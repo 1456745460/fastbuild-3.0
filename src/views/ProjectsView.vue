@@ -1,8 +1,8 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { ArrowDown, ArrowUp, Plus, Search } from '@element-plus/icons-vue'
+import { Plus, Rank, Search } from '@element-plus/icons-vue'
 import PageHeader from '../components/PageHeader.vue'
 import BackupDialog from '../components/dialogs/BackupDialog.vue'
 import ProjectDialog from '../components/dialogs/ProjectDialog.vue'
@@ -24,7 +24,10 @@ const dialogVisible = ref(false)
 const editingProject = ref(null)
 const backupVisible = ref(false)
 const backupProject = ref(null)
-const movingId = ref('')
+const tableCardRef = ref(null)
+const draggingId = ref('')
+const dropTarget = ref({ id: '', after: false })
+const savingOrder = ref(false)
 
 const searching = computed(() => keyword.value.trim().length > 0)
 
@@ -64,19 +67,6 @@ function serverFor(project) {
   )
 }
 
-function fullIndex(project) {
-  return store.projects.findIndex((item) => item.id === project.id)
-}
-
-function canMoveUp(project) {
-  return !searching.value && fullIndex(project) > 0
-}
-
-function canMoveDown(project) {
-  const index = fullIndex(project)
-  return !searching.value && index >= 0 && index < store.projects.length - 1
-}
-
 function canBrowseBackups(project) {
   return Boolean(
     project.server_ip?.trim() && project.username?.trim() && project.server_dir?.trim(),
@@ -96,6 +86,7 @@ async function refresh() {
 
 onMounted(async () => {
   await refresh()
+  syncDraggableRows()
   if (!store.jdkScanned) {
     scanJdk().catch(() => {
       /* JDK 扫描失败不阻塞项目集使用 */
@@ -137,16 +128,98 @@ async function remove(project) {
   }
 }
 
-async function move(project, delta) {
-  if (movingId.value) return
-  movingId.value = project.id
+function projectRowFromEvent(event) {
+  const target = event.target
+  if (!(target instanceof Element)) return null
+  const row = target.closest('tr.el-table__row')
+  if (!row?.parentElement) return null
+  const index = Array.from(row.parentElement.rows).indexOf(row)
+  const project = filteredProjects.value[index]
+  return project ? { row, project } : null
+}
+
+/** 行可拖拽只靠原生 draggable 属性，表格重渲染后需重新设置。 */
+async function syncDraggableRows() {
+  await nextTick()
+  const card = tableCardRef.value
+  if (!card) return
+  const enabled = !searching.value
+  for (const row of card.querySelectorAll('tr.el-table__row')) row.draggable = enabled
+}
+
+watch([() => filteredProjects.value.map((project) => project.id).join('|'), searching], syncDraggableRows)
+
+function rowClassName({ row }) {
+  const classes = []
+  if (row.id === draggingId.value) classes.push('is-dragging')
+  if (row.id === dropTarget.value.id) {
+    classes.push(dropTarget.value.after ? 'is-drop-after' : 'is-drop-before')
+  }
+  return classes.join(' ')
+}
+
+function resetDrag() {
+  draggingId.value = ''
+  dropTarget.value = { id: '', after: false }
+}
+
+function onDragStart(event) {
+  const hit = projectRowFromEvent(event)
+  if (!hit || searching.value || savingOrder.value) {
+    event.preventDefault()
+    return
+  }
+  draggingId.value = hit.project.id
+  dropTarget.value = { id: '', after: false }
+  event.dataTransfer.effectAllowed = 'move'
+  // Firefox 必须写入数据才会启动拖拽。
+  event.dataTransfer.setData('text/plain', hit.project.id)
+}
+
+function onDragOver(event) {
+  if (!draggingId.value) return
+  const hit = projectRowFromEvent(event)
+  if (!hit) return
+  event.preventDefault()
+  event.dataTransfer.dropEffect = 'move'
+  if (hit.project.id === draggingId.value) {
+    dropTarget.value = { id: '', after: false }
+    return
+  }
+  const rect = hit.row.getBoundingClientRect()
+  dropTarget.value = { id: hit.project.id, after: event.clientY > rect.top + rect.height / 2 }
+}
+
+async function onDrop(event) {
+  if (!draggingId.value) return
+  event.preventDefault()
+  const from = filteredProjects.value.findIndex((project) => project.id === draggingId.value)
+  const targetId = dropTarget.value.id
+  const placeAfter = dropTarget.value.after
+  resetDrag()
+  const to = filteredProjects.value.findIndex((project) => project.id === targetId)
+  if (from < 0 || to < 0 || from === to) return
+  const insertAt = placeAfter ? (from < to ? to : to + 1) : from < to ? to - 1 : to
+  if (insertAt === from) return
+
+  const previous = store.projects.slice()
+  const next = previous.slice()
+  const [moved] = next.splice(from, 1)
+  next.splice(insertAt, 0, moved)
+  store.projects = next
+
+  savingOrder.value = true
   try {
-    const data = await api.post(`/projects/${project.id}/move`, { delta })
+    const data = await api.post('/projects/reorder', {
+      ids: next.map((project) => project.id),
+    })
     store.projects = data.projects
   } catch (error) {
+    store.projects = previous
     ElMessage.error(error.message)
   } finally {
-    movingId.value = ''
+    savingOrder.value = false
+    syncDraggableRows()
   }
 }
 
@@ -207,25 +280,39 @@ async function deploy(project) {
     </PageHeader>
 
     <div class="page-body">
-      <div class="table-card">
+      <div ref="tableCardRef" class="table-card">
         <el-table
           v-loading="loading"
           :data="filteredProjects"
           row-key="id"
           height="100%"
+          :row-class-name="rowClassName"
           :empty-text="searching ? '没有匹配的项目' : '暂无项目，点击右上角新增项目'"
           style="width: 100%"
+          @dragstart="onDragStart"
+          @dragover="onDragOver"
+          @drop="onDrop"
+          @dragend="resetDrag"
         >
-          <el-table-column label="项目名称" min-width="210">
+          <el-table-column label="项目名称" min-width="230">
             <template #default="{ row }">
-              <div class="cell-stack">
-                <span class="table-main">{{ row.name }}</span>
-                <span class="cell-stack__sub" :title="row.project_dir">{{ row.project_dir }}</span>
+              <div class="name-cell">
+                <span
+                  class="drag-handle"
+                  :class="{ 'is-disabled': searching }"
+                  :title="searching ? '搜索状态下无法调整顺序' : '拖动调整项目顺序'"
+                >
+                  <el-icon><Rank /></el-icon>
+                </span>
+                <div class="cell-stack">
+                  <span class="table-main">{{ row.name }}</span>
+                  <span class="cell-stack__sub" :title="row.project_dir">{{ row.project_dir }}</span>
+                </div>
               </div>
             </template>
           </el-table-column>
 
-          <el-table-column label="类型" width="112">
+          <el-table-column label="类型" width="128">
             <template #default="{ row }">
               <span class="type-badge" :class="`type-badge--${projectTypeTone(row.project_type)}`">
                 {{ projectTypeLabel(row.project_type) }}
@@ -250,24 +337,9 @@ async function deploy(project) {
             </template>
           </el-table-column>
 
-          <el-table-column label="操作" width="372" fixed="right">
+          <el-table-column label="操作" width="300" fixed="right">
             <template #default="{ row }">
               <div class="row-actions">
-                <el-button
-                  class="icon-button"
-                  :icon="ArrowUp"
-                  title="上移"
-                  :disabled="!canMoveUp(row)"
-                  :loading="movingId === row.id"
-                  @click="move(row, -1)"
-                />
-                <el-button
-                  class="icon-button"
-                  :icon="ArrowDown"
-                  title="下移"
-                  :disabled="!canMoveDown(row)"
-                  @click="move(row, 1)"
-                />
                 <el-button
                   type="primary"
                   class="deploy-button"

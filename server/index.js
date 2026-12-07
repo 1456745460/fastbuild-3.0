@@ -8,7 +8,7 @@ import { scanBuildTargets } from './detector.js'
 import { isProductionName } from './env-guard.js'
 import { scanJdk } from './jdk.js'
 import { pickDirectory, pickFile } from './pick.js'
-import { closeQuietly, connectServer } from './ssh.js'
+import { closeQuietly, connectServer, TEST_CONNECT_TIMEOUT_MS } from './ssh.js'
 import {
   appDir,
   generateId,
@@ -112,16 +112,18 @@ app.delete('/api/projects/:id', (request, response) => {
   response.json({ projects: decorateProjects(remaining) })
 })
 
-app.post('/api/projects/:id/move', (request, response) => {
-  const delta = Number(request.body?.delta)
-  if (delta !== 1 && delta !== -1) throw httpError(400, 'delta 只能是 1 或 -1')
-  const { projects, project } = findProject(request.params.id)
-  const index = projects.findIndex((item) => item.id === project.id)
-  const target = index + delta
-  if (target < 0 || target >= projects.length) throw httpError(400, '已经到列表边界，无法继续移动')
-  ;[projects[index], projects[target]] = [projects[target], projects[index]]
-  saveProjects(projects)
-  response.json({ projects: decorateProjects(projects) })
+app.post('/api/projects/reorder', (request, response) => {
+  const ids = Array.isArray(request.body?.ids) ? request.body.ids.map((id) => String(id)) : null
+  if (!ids) throw httpError(400, 'ids 必须是项目 id 数组')
+  const projects = loadProjects()
+  const byId = new Map(projects.map((project) => [project.id, project]))
+  const unique = new Set(ids)
+  if (unique.size !== ids.length || ids.length !== projects.length || ids.some((id) => !byId.has(id))) {
+    throw httpError(400, '排序列表必须包含全部项目且不能重复')
+  }
+  const reordered = ids.map((id) => byId.get(id))
+  saveProjects(reordered)
+  response.json({ projects: decorateProjects(reordered) })
 })
 
 app.post('/api/projects/scan-targets', (request, response) => {
@@ -217,7 +219,7 @@ app.post(
     }
     let client
     try {
-      client = await connectServer(candidate, { timeout: 10000 })
+      client = await connectServer(candidate, { timeout: TEST_CONNECT_TIMEOUT_MS })
       response.json({ ok: true, message: '连接成功！' })
     } catch (error) {
       response.json({ ok: false, message: error.message || String(error) })

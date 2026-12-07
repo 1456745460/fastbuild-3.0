@@ -494,6 +494,56 @@ body {
   line-height: 1.5;
 }
 
+/* 列间分隔线：竖向走向，最后一列不加，避免和卡片右边框叠成双线 */
+.el-table th.el-table__cell:not(:last-child),
+.el-table td.el-table__cell:not(:last-child) {
+  border-right: 1px solid var(--el-table-border-color);
+}
+
+/* ── 项目集拖拽排序 ────────────────────────────────────── */
+.name-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.drag-handle {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 28px;
+  color: var(--fb-dim);
+  cursor: grab;
+}
+
+.drag-handle.is-disabled {
+  color: var(--el-disabled-text-color);
+  cursor: default;
+}
+
+.el-table__body tr.el-table__row[draggable='true'] {
+  cursor: grab;
+}
+
+.el-table__body tr.el-table__row[draggable='true']:active {
+  cursor: grabbing;
+}
+
+.el-table__body tr.is-dragging > td.el-table__cell {
+  opacity: 0.4;
+}
+
+.el-table__body tr.is-drop-before > td.el-table__cell {
+  box-shadow: inset 0 2px 0 var(--fb-accent);
+}
+
+.el-table__body tr.is-drop-after > td.el-table__cell {
+  box-shadow: inset 0 -2px 0 var(--fb-accent);
+}
+
 .el-table--enable-row-hover .el-table__body tr:hover > td.el-table__cell {
   background: rgba(49, 50, 68, 0.4);
 }

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, onUpdated, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { CopyDocument } from '@element-plus/icons-vue'
@@ -29,7 +29,18 @@ const logBody = ref(null)
 let source = null
 let disposed = false
 
-const MAX_LINES = 3000
+const MAX_LINES = 2000
+// 日志聚合：mvn 一次能刷出几百行（javac verbose），逐行渲染会把 WebView 主线程占满，
+// 表现为日志静止、停止/返回按钮点不动。先入缓冲，按时间窗口批量插入。
+const LOG_BATCH = 300
+const FLUSH_INTERVAL_MS = 80
+// 超过上限再多留一段才裁剪，避免每批都触发整表 key 错位重排。
+const TRIM_SLACK = 500
+
+const pendingLines = []
+let flushTimer = 0
+let scrollFrame = 0
+let flushing = false
 
 const running = computed(() => status.value === 'running' || status.value === 'stopping')
 const isUploading = computed(() => progress.value.phase === 'upload')
@@ -60,11 +71,37 @@ const logCount = computed(() => logs.value.length)
 
 const artifactCandidates = computed(() => artifactDialog.value.candidates)
 
-function pushLog(line) {
-  logs.value.push({ text: line, tone: lineTone(line) })
-  if (logs.value.length > MAX_LINES) {
-    logs.value.splice(0, logs.value.length - MAX_LINES)
+function queueLog(line) {
+  pendingLines.push({ text: line, tone: lineTone(line) })
+  if (!flushTimer && !flushing) flushTimer = setTimeout(flushLogs, FLUSH_INTERVAL_MS)
+}
+
+function trimLogs() {
+  if (logs.value.length <= MAX_LINES + TRIM_SLACK) return
+  logs.value.splice(0, logs.value.length - MAX_LINES)
+}
+
+function yieldToMain() {
+  if (typeof window.scheduler?.yield === 'function') return window.scheduler.yield()
+  return new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+async function flushLogs() {
+  flushTimer = 0
+  if (flushing) return
+  flushing = true
+  try {
+    while (pendingLines.length) {
+      const batch = pendingLines.splice(0, LOG_BATCH)
+      for (const line of batch) logs.value.push(line)
+      trimLogs()
+      // 一批插完还有积压时先让出主线程，别让一次插入变成几十秒的超长任务。
+      if (pendingLines.length) await yieldToMain()
+    }
+  } finally {
+    flushing = false
   }
+  scheduleScroll()
 }
 
 function lineTone(line) {
@@ -90,7 +127,7 @@ function handleEvent(type, data) {
     return
   }
   if (type === 'log') {
-    pushLog(data.line)
+    queueLog(data.line)
     return
   }
   if (type === 'progress') {
@@ -107,7 +144,7 @@ function handleEvent(type, data) {
       selected: data.candidates?.[0] || '',
       submitting: false,
     }
-    pushLog('检测到多个 Spring Boot jar，等待选择上传产物...')
+    queueLog('检测到多个 Spring Boot jar，等待选择上传产物...')
     return
   }
   if (type === 'artifact-resolved') {
@@ -121,9 +158,9 @@ function handleEvent(type, data) {
       ...progress.value,
       percent: data.status === 'success' ? 100 : progress.value.percent,
     }
-    if (data.status === 'success') pushLog(`✓ ${data.message || '部署完成！'}`)
-    else if (data.status === 'failed') pushLog(`✗ 错误：${data.message}`)
-    else pushLog(`✗ ${data.message || '部署已停止'}`)
+    if (data.status === 'success') queueLog(`✓ ${data.message || '部署完成！'}`)
+    else if (data.status === 'failed') queueLog(`✗ 错误：${data.message}`)
+    else queueLog(`✗ ${data.message || '部署已停止'}`)
     source?.close()
     source = null
   }
@@ -162,37 +199,41 @@ async function connect() {
   } catch (error) {
     status.value = 'failed'
     statusMessage.value = error.message
-    pushLog(`✗ ${error.message}`)
+    queueLog(`✗ ${error.message}`)
   }
 }
 
 onMounted(connect)
 
-onBeforeUnmount(() => {
-  disposed = true
+function stopStream() {
   source?.close()
   source = null
-})
-
-onBeforeRouteLeave(() => {
-  source?.close()
-  source = null
-})
-
-function scrollToBottom() {
-  if (!autoScroll.value) return
-  const element = logBody.value
-  if (!element) return
-  element.scrollTop = element.scrollHeight
+  clearTimeout(flushTimer)
+  flushTimer = 0
+  cancelAnimationFrame(scrollFrame)
+  scrollFrame = 0
 }
 
-watch(() => logs.value.length, async () => {
-  await nextTick()
-  scrollToBottom()
+onBeforeUnmount(() => {
+  disposed = true
+  stopStream()
 })
 
-onUpdated(() => {
-  scrollToBottom()
+onBeforeRouteLeave(stopStream)
+
+function scheduleScroll() {
+  if (!autoScroll.value || scrollFrame) return
+  // 读 scrollHeight / 写 scrollTop 放到下一帧，一批日志只滚动一次。
+  scrollFrame = requestAnimationFrame(() => {
+    scrollFrame = 0
+    const element = logBody.value
+    if (!element) return
+    element.scrollTop = element.scrollHeight
+  })
+}
+
+watch(autoScroll, (enabled) => {
+  if (enabled) scheduleScroll()
 })
 
 async function stopDeploy() {
@@ -217,7 +258,7 @@ async function confirmArtifact() {
       path: artifactDialog.value.selected || null,
     })
     if (artifactDialog.value.selected) {
-      pushLog(`已确认上传产物：${artifactDialog.value.selected.split('/').pop()}`)
+      queueLog(`已确认上传产物：${artifactDialog.value.selected.split('/').pop()}`)
     }
     artifactDialog.value.visible = false
   } catch (error) {
@@ -231,7 +272,7 @@ async function cancelArtifact() {
   artifactDialog.value.submitting = true
   try {
     await api.post(`/deploys/${deployId.value}/artifact`, { path: null })
-    pushLog('已取消上传产物选择。')
+    queueLog('已取消上传产物选择。')
     artifactDialog.value.visible = false
   } catch (error) {
     ElMessage.error(error.message)
@@ -241,6 +282,7 @@ async function cancelArtifact() {
 }
 
 async function copyLogs() {
+  await flushLogs()
   const text = logs.value.map((line) => line.text).join('\n')
   try {
     await navigator.clipboard.writeText(text)
