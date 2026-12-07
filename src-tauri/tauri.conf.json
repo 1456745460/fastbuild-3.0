@@ -1,0 +1,48 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "FastBuild",
+  "version": "3.0.0",
+  "identifier": "com.wangbingbing.fastbuild",
+  "build": {
+    "beforeDevCommand": "npm run dev:all",
+    "devUrl": "http://127.0.0.1:5173",
+    "beforeBuildCommand": "npm run build && npm run sidecar",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "FastBuild — 快速部署控制台",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1080,
+        "minHeight": 700,
+        "center": true,
+        "maximized": true,
+        "theme": "Dark",
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app"],
+    "category": "DeveloperTool",
+    "shortDescription": "快速部署控制台",
+    "longDescription": "FastBuild 构建 Spring Boot / Vite 项目并通过 SSH 发布到服务器，自动保留带时间戳的旧版本备份。",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns"
+    ],
+    "externalBin": ["binaries/fastbuild-server"],
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    }
+  }
+}

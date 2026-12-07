@@ -1,0 +1,10 @@
+node_modules/
+dist/
+dist-sidecar/
+src-tauri/target/
+src-tauri/binaries/fastbuild-server-*
+src-tauri/gen/
+.thinkrail/
+.DS_Store
+*.log
+server/.cache/

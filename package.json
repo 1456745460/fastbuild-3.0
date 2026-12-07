@@ -1,0 +1,38 @@
+{
+  "name": "fastbuild",
+  "productName": "FastBuild",
+  "version": "3.0.0",
+  "private": true,
+  "type": "module",
+  "description": "FastBuild — 快速部署控制台",
+  "scripts": {
+    "dev": "vite",
+    "dev:api": "node server/index.js --port 8787",
+    "dev:all": "concurrently -k -n web,api -c cyan,green \"npm:dev\" \"npm:dev:api\"",
+    "build": "vite build",
+    "start": "node server/index.js --port 47821",
+    "serve": "node server/index.js --port 8787",
+    "sidecar": "node scripts/build-sidecar.mjs",
+    "tauri": "tauri",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build"
+  },
+  "dependencies": {
+    "@element-plus/icons-vue": "^2.3.2",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
+    "archiver": "^7.0.1",
+    "element-plus": "^2.11.8",
+    "express": "^4.21.2",
+    "ssh2": "^1.17.0",
+    "vue": "^3.5.24",
+    "vue-router": "^4.6.3"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.9.3",
+    "@vitejs/plugin-vue": "^6.0.2",
+    "concurrently": "^9.2.1",
+    "esbuild": "^0.27.0",
+    "postject": "^1.0.0-alpha.6",
+    "vite": "^7.2.4"
+  }
+}
