@@ -7,7 +7,13 @@ function connectionError(error) {
   return new Error(message)
 }
 
-export function connectServer(config, { timeout = 20000 } = {}) {
+// 连接超时：默认 20s 对 GSSAPI/UseDNS 慢的服务器不够 —— 有服务器 SSH 握手固定要 10s
+// 以上（服务端 GSSAPIAuthentication yes），10s 的测试超时正好踩在失败边缘。
+export const CONNECT_TIMEOUT_MS = 45000
+// 测试连接只需要拿到握手结果，比真实部署短一些，也足以覆盖 10s 级的服务端延迟。
+export const TEST_CONNECT_TIMEOUT_MS = 30000
+
+export function connectServer(config, { timeout = CONNECT_TIMEOUT_MS } = {}) {
   return new Promise((resolve, reject) => {
     const client = new Client()
     let settled = false

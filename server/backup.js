@@ -2,7 +2,7 @@
 import posixpath from 'node:path/posix'
 import { detectProjectType } from './detector.js'
 import { buildDeleteCommand } from './shell.js'
-import { closeQuietly, connectServer, execRemote, openSftp, sftpReaddir } from './ssh.js'
+import { CONNECT_TIMEOUT_MS, closeQuietly, connectServer, execRemote, openSftp, sftpReaddir } from './ssh.js'
 
 export const BACKUP_TIMESTAMP_PATTERN = /\.bak_(\d{12})$/
 const ANY_BACKUP_PATTERN = /^[^/]+\.bak_\d{12}$/
@@ -110,7 +110,7 @@ async function connectForBackup(config, signal) {
   if (!config.server_ip || !config.username) throw scopeError('项目未配置服务器，无法读取备份')
   if (signal?.aborted) throw new Error('已取消')
   try {
-    return await connectServer(config, { timeout: 20000 })
+    return await connectServer(config, { timeout: CONNECT_TIMEOUT_MS })
   } catch (error) {
     throw connectionError(error)
   }
