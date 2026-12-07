@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- macOS 15+ 访问局域网必须声明用途，否则系统不会正常登记「本地网络」授权。 -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>FastBuild 需要通过 SSH 连接局域网内的服务器，上传构建产物并执行部署命令。</string>
+</dict>
+</plist>
