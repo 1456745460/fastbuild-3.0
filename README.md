@@ -52,13 +52,15 @@ src-tauri/target/release/bundle/macos/FastBuild.app
 
 ### macOS 一键打包
 
-`build_macos.sh` 把环境检查、依赖安装、`tauri build`、ad-hoc 签名和产物打印串起来：
+`build_macos.sh` 把环境检查、依赖安装、`tauri build`、ad-hoc 签名和产物打印串起来，
+结束时自动用 Finder 打开 `src-tauri/target/release/bundle/macOS` 目录：
 
 ```bash
-./build_macos.sh           # 打包 .app
-./build_macos.sh --dmg     # 同时产出 .dmg
-./build_macos.sh --clean   # 先清理 dist/、dist-sidecar/ 与 sidecar 二进制
-./build_macos.sh --open    # 打完直接打开 App
+./build_macos.sh              # 打包 .app，完成后自动打开 Finder
+./build_macos.sh --dmg        # 同时产出 .dmg
+./build_macos.sh --clean      # 先清理 dist/、dist-sidecar/ 与 sidecar 二进制
+./build_macos.sh --open       # 打完直接打开 App
+./build_macos.sh --no-finder  # 不自动打开 Finder（SSH / CI 等无 GUI 环境）
 ```
 
 脚本按 `rustc -vV` 的 host triple 打包（如 `aarch64-apple-darwin`），不做交叉编译；
@@ -82,14 +84,18 @@ SSH 密码以明文保存在本机 JSON 中（与原版行为一致），请自�
 
 ## 部署规则
 
-- **Spring Boot**：上传 jar 到目标目录；目标 jar 已存在时先改名为 `<jar>.bak_YYYYMMDDHHmm`。
+- **Spring Boot**：上传 jar 到目标目录；目标 jar 已存在时先改名为 `<jar>.bak_YYYYMMDDHHmmss`。
 - **Vite**：构建 `dist` 并打 zip，上传到目标同级临时目录，解压后把旧目录改名为
-  `<目录名>.bak_YYYYMMDDHHmm`，再切换到新目录。
+  `<目录名>.bak_YYYYMMDDHHmmss`，再切换到新目录。
+- 服务器目录必须是可定位的**绝对路径**（以 `/` 开头）；`/`、`.`、`..`、`~/app` 与相对路径会直接报错。
 - 新文件先上传到唯一临时路径；准备失败不移动线上旧目标。
-- 备份目标重名时停止部署，不覆盖已有备份。
-- 部署完成后清理远程临时文件；按配置执行 `cd <目标目录> && <启动命令>`。
+- 切换新版本失败时自动把旧目标移回原位（回滚）；备份目标重名时停止部署，不覆盖已有备份。
+- 部署完成后清理远程临时文件（下次部署开始前也会再清一次残留）；按配置执行 `cd <目标目录> && <启动命令>`。
+- 启动命令只允许单行（换行会被规整为空格）；若 60s 内没有退出，按“仍在运行”处理并断开输出。
+- 前端项目依赖未变化时跳过安装，有 lockfile 时使用 `npm ci`。
 - 同一时刻只允许一个部署任务，重复触发会提示并拒绝。
-- 项目名称包含 `prd`、`prod`、`外网`、`生产`、`线上`（不区分大小写）时，部署前先确认。
+- 旧备份名（`YYYYMMDDHHmm`）仍可浏览与删除，新建备份精确到秒。
+- 项目名称包含 `prd`、`prod`（按英文词边界）、`外网`、`生产`、`线上` 时，部署前先确认；接口层也要求带确认标记。
 
 ## 目录结构
 
@@ -119,4 +125,14 @@ scripts/build-sidecar.mjs  Node 服务 → SEA 可执行文件
 | 8787 | 开发模式 API（Vite 代理 `/api`） |
 | 47821 | 生产 / Tauri sidecar API |
 
-服务只监听 `127.0.0.1`。
+服务只监听 `127.0.0.1`，但这并不阻止浏览器跨源请求，因此还需要应用层边界：
+
+- 只接受**回环 Host**（`127.0.0.1` / `localhost` / `::1`），挡住 DNS rebinding。
+- 带 `Origin` 的请求必须来自已知前端：`http://127.0.0.1:5173`、`http://localhost:5173` 或 Tauri 页面；
+  其它来源一律 403，且不再回显通配的 `Access-Control-Allow-Origin`。
+- 无 `Origin` 的跨站请求（`Sec-Fetch-Site: cross-site`）一律 403。
+- Tauri 打包版每次启动生成随机 token，只通过 `--token` 参数交给自己的 sidecar；
+  前端经 Rust 命令 `fastbuild_runtime` 取得后随每个请求发送（SSE 用 `?token=`）。
+  抢占 47821 的其它进程拿不到 token，也看不到 SSH 密码。
+
+本地校验：`npm run check`（语法 + 单元测试），CI 见 `.github/workflows/ci.yml`。
