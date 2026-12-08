@@ -2,7 +2,31 @@ const isTauri =
   typeof window !== 'undefined' &&
   (window.location.protocol === 'tauri:' || window.location.hostname === 'tauri.localhost')
 
-export const API_BASE = isTauri ? 'http://127.0.0.1:47821' : import.meta.env.VITE_API_BASE || ''
+const TAURI_FALLBACK_BASE = 'http://127.0.0.1:47821'
+
+// 浏览器由 Node 服务同源提供（或 Vite 代理），不需要 token；
+// Tauri 下由 Rust 侧生成随机 token 并通过 argv 交给自己的 sidecar，前端向 Rust 取同一次启动的值。
+let runtimePromise = null
+
+export function runtimeInfo() {
+  if (!isTauri) return Promise.resolve(null)
+  if (!runtimePromise) {
+    runtimePromise = import('@tauri-apps/api/core')
+      .then(({ invoke }) => invoke('fastbuild_runtime'))
+      .catch(() => null)
+  }
+  return runtimePromise
+}
+
+export const API_BASE = isTauri ? TAURI_FALLBACK_BASE : import.meta.env.VITE_API_BASE || ''
+
+async function resolveConnection() {
+  const runtime = await runtimeInfo()
+  return {
+    base: runtime?.base || API_BASE,
+    token: runtime?.token || '',
+  }
+}
 
 export class ApiError extends Error {
   constructor(message, status) {
@@ -12,14 +36,16 @@ export class ApiError extends Error {
 }
 
 async function request(path, { method = 'GET', body } = {}) {
+  const { base, token } = await resolveConnection()
   const options = { method, headers: {} }
+  if (token) options.headers['X-FastBuild-Token'] = token
   if (body !== undefined) {
     options.headers['Content-Type'] = 'application/json'
     options.body = JSON.stringify(body)
   }
   let response
   try {
-    response = await fetch(`${API_BASE}/api${path}`, options)
+    response = await fetch(`${base}/api${path}`, options)
   } catch {
     throw new ApiError('无法连接本地 FastBuild 服务，请确认服务已启动', 0)
   }
@@ -45,6 +71,12 @@ export const api = {
   delete: (path) => request(path, { method: 'DELETE' }),
 }
 
-export function eventStream(path) {
-  return new EventSource(`${API_BASE}/api${path}`)
+/** EventSource 无法设置请求头，token 走 query 参数（仅本机回环使用）。 */
+export async function eventStream(path) {
+  const { base, token } = await resolveConnection()
+  const separator = path.includes('?') ? '&' : '?'
+  const url = token
+    ? `${base}/api${path}${separator}token=${encodeURIComponent(token)}`
+    : `${base}/api${path}`
+  return new EventSource(url)
 }

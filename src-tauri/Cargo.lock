@@ -741,6 +741,7 @@ dependencies = [
 name = "fastbuild"
 version = "3.0.0"
 dependencies = [
+ "serde",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

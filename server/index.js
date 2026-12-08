@@ -1,13 +1,16 @@
+import { timingSafeEqual } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import express from 'express'
+import { APP_VERSION } from '../shared/app-info.js'
 import { deleteBackups, listBackups } from './backup.js'
 import { DeployManager } from './deploy-manager.js'
 import { scanBuildTargets } from './detector.js'
 import { isProductionName } from './env-guard.js'
 import { scanJdk } from './jdk.js'
 import { pickDirectory, pickFile } from './pick.js'
+import { resolveRemoteDir } from './remote-dir.js'
 import { closeQuietly, connectServer, TEST_CONNECT_TIMEOUT_MS } from './ssh.js'
 import {
   appDir,
@@ -27,6 +30,95 @@ const moduleDir =
   typeof __dirname === 'string' ? __dirname : path.dirname(fileURLToPath(import.meta.url))
 const DIST_DIR = path.resolve(moduleDir, '..', 'dist')
 const manager = new DeployManager()
+
+// ── 本机访问边界 ─────────────────────────────────────────
+// 服务只该被本机前端使用：任何网页都能向 127.0.0.1 发请求，因此必须显式拒绝
+// 非回环 Host（DNS rebinding）与未知 Origin（跨站网页）。
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
+// Tauri 页面（macOS 的 tauri://localhost、Windows 的 http://tauri.localhost）同样放行。
+const ALLOWED_ORIGIN_HOSTS = new Set([...LOOPBACK_HOSTS, 'tauri.localhost'])
+
+function readRuntimeToken() {
+  const index = process.argv.indexOf('--token')
+  if (index >= 0 && process.argv[index + 1]) return String(process.argv[index + 1])
+  return String(process.env.FASTBUILD_TOKEN || '')
+}
+
+// Tauri 每次启动生成随机 token 并只通过 argv 交给自己的 sidecar，
+// 其它进程无法预知，因此占用 47821 的冒充者拿不到带 token 的请求。
+const RUNTIME_TOKEN = readRuntimeToken()
+
+function hostnameOf(hostHeader) {
+  if (!hostHeader) return ''
+  const value = String(hostHeader).trim().toLowerCase()
+  if (value.startsWith('[')) return value.slice(0, value.indexOf(']') + 1)
+  return value.split(':')[0]
+}
+
+/** 只允许回环地址与 Tauri 自定义协议页面的 Origin；普通域名一律视为跨站。 */
+function originHostOf(origin) {
+  try {
+    return new URL(String(origin)).hostname.toLowerCase()
+  } catch {
+    return ''
+  }
+}
+
+function tokenMatches(provided) {
+  if (!RUNTIME_TOKEN) return true
+  if (!provided) return false
+  const left = Buffer.from(String(provided))
+  const right = Buffer.from(RUNTIME_TOKEN)
+  return left.length === right.length && timingSafeEqual(left, right)
+}
+
+function localGuard(request, response, next) {
+  response.setHeader('X-Content-Type-Options', 'nosniff')
+  if (!LOOPBACK_HOSTS.has(hostnameOf(request.headers.host))) {
+    response.status(403).json({ error: 'FastBuild 只接受来自本机回环地址的请求' })
+    return
+  }
+  const origin = request.headers.origin ? String(request.headers.origin).toLowerCase() : ''
+  if (origin && !ALLOWED_ORIGIN_HOSTS.has(originHostOf(origin))) {
+    response.status(403).json({ error: '未授权的请求来源' })
+    return
+  }
+  // 无 Origin 的请求只应来自同源页面或本机脚本；跨站子资源/表单一律拒绝。
+  const site = request.headers['sec-fetch-site']
+  if (!origin && site && site !== 'same-origin' && site !== 'none' && site !== 'same-site') {
+    response.status(403).json({ error: '拒绝跨站请求' })
+    return
+  }
+  if (origin) {
+    response.setHeader('Access-Control-Allow-Origin', origin)
+    response.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Last-Event-ID, X-FastBuild-Token',
+    )
+    response.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
+    response.setHeader('Access-Control-Max-Age', '600')
+    response.setHeader('Vary', 'Origin')
+  }
+  if (request.method === 'OPTIONS') {
+    response.status(204).end()
+    return
+  }
+  next()
+}
+
+function localTokenGuard(request, response, next) {
+  if (!RUNTIME_TOKEN) {
+    next()
+    return
+  }
+  // EventSource 无法设置自定义头，SSE 允许用 query 传同一个 token。
+  const provided = request.headers['x-fastbuild-token'] || request.query.token
+  if (!tokenMatches(provided)) {
+    response.status(401).json({ error: '本地服务需要授权：请从 FastBuild 应用内访问' })
+    return
+  }
+  next()
+}
 
 function httpError(status, message) {
   const error = new Error(message)
@@ -60,27 +152,42 @@ function decorateProjects(projects) {
   }))
 }
 
+// 接口层必须自己校验必填项：不能只靠前端表单。
+function assertProjectPayload(project) {
+  const missing = []
+  if (!String(project.name || '').trim()) missing.push('项目名称')
+  if (!String(project.project_dir || '').trim()) missing.push('项目目录')
+  if (!String(project.server_ip || '').trim()) missing.push('服务器 IP')
+  if (!String(project.server_dir || '').trim()) missing.push('服务器目录')
+  if (missing.length) throw httpError(400, `请先填写：${missing.join('、')}`)
+  // 相对路径先允许保存（历史数据），部署时再要求改绝对路径；绝对路径必须能定位到具体目录。
+  const remoteDir = String(project.server_dir || '').trim()
+  if (remoteDir.startsWith('/')) {
+    try {
+      resolveRemoteDir(remoteDir)
+    } catch (error) {
+      throw httpError(400, error.message)
+    }
+  }
+}
+
 function appendLogLine(response, event, data) {
   response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
 }
 
 const app = express()
 app.disable('x-powered-by')
-app.use((request, response, next) => {
-  response.setHeader('Access-Control-Allow-Origin', request.headers.origin || '*')
-  response.setHeader('Access-Control-Allow-Headers', 'Content-Type, Last-Event-ID')
-  response.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
-  response.setHeader('Vary', 'Origin')
-  if (request.method === 'OPTIONS') {
-    response.status(204).end()
-    return
-  }
-  next()
-})
+app.use(localGuard)
+app.use(localTokenGuard)
 app.use(express.json({ limit: '1mb' }))
 
 app.get('/api/health', (_request, response) => {
-  response.json({ ok: true, version: '3.0.0', appDir: appDir() })
+  response.json({
+    ok: true,
+    app: 'fastbuild',
+    version: APP_VERSION,
+    authorizationRequired: Boolean(RUNTIME_TOKEN),
+  })
 })
 
 // ── 项目集 ────────────────────────────────────────────────
@@ -91,6 +198,7 @@ app.get('/api/projects', (_request, response) => {
 app.post('/api/projects', (request, response) => {
   const projects = loadProjects()
   const project = normalizeProject({ ...request.body, id: uniqueId(projects) })
+  assertProjectPayload(project)
   projects.push(project)
   saveProjects(projects)
   response.status(201).json({ project: decorateProjects([project])[0], projects: decorateProjects(projects) })
@@ -99,6 +207,7 @@ app.post('/api/projects', (request, response) => {
 app.put('/api/projects/:id', (request, response) => {
   const { projects, project } = findProject(request.params.id)
   const merged = normalizeProject({ ...project, ...request.body, id: project.id })
+  assertProjectPayload(merged)
   const index = projects.findIndex((item) => item.id === project.id)
   projects[index] = merged
   saveProjects(projects)
@@ -126,18 +235,21 @@ app.post('/api/projects/reorder', (request, response) => {
   response.json({ projects: decorateProjects(reordered) })
 })
 
-app.post('/api/projects/scan-targets', (request, response) => {
-  const projectDir = String(request.body?.projectDir || '').trim()
-  const projectType = String(request.body?.projectType || 'auto')
-  if (!projectDir) throw httpError(400, '请先填写项目目录')
-  let targets
-  try {
-    targets = scanBuildTargets(projectDir, projectType)
-  } catch (error) {
-    throw httpError(400, error.message)
-  }
-  response.json({ targets })
-})
+app.post(
+  '/api/projects/scan-targets',
+  asyncRoute(async (request, response) => {
+    const projectDir = String(request.body?.projectDir || '').trim()
+    const projectType = String(request.body?.projectType || 'auto')
+    if (!projectDir) throw httpError(400, '请先填写项目目录')
+    let targets
+    try {
+      targets = await scanBuildTargets(projectDir, projectType)
+    } catch (error) {
+      throw httpError(400, error.message)
+    }
+    response.json({ targets })
+  }),
+)
 
 app.get(
   '/api/projects/:id/backups',
@@ -279,6 +391,12 @@ app.get('/api/deploys/active', (_request, response) => {
 app.post('/api/deploys', (request, response) => {
   const projectId = String(request.body?.projectId || '')
   if (!projectId) throw httpError(400, '缺少项目 id')
+  const project = loadProjects().find((item) => item.id === projectId)
+  if (!project) throw httpError(404, '项目不存在或已被删除')
+  // 生产确认不能只靠前端弹窗：接口层也要求明确意图。
+  if (isProductionName(project.name) && request.body?.confirmProduction !== true) {
+    throw httpError(428, `项目「${project.name}」看起来是生产环境，请在界面上确认后再部署`)
+  }
   const session = manager.start(projectId)
   response.status(201).json({ session: session.snapshot() })
 })
@@ -312,7 +430,7 @@ app.post('/api/deploys/:id/stop', (request, response) => {
 // ── 前端静态资源 ──────────────────────────────────────────
 if (fs.existsSync(DIST_DIR)) {
   app.use(express.static(DIST_DIR, { index: false, maxAge: '1h' }))
-  app.get(/^\/(?!api\/).*/, (_request, response) => {
+  app.get(/^\/(?!api(\/|$)).*/, (_request, response) => {
     response.sendFile(path.join(DIST_DIR, 'index.html'))
   })
 } else {
@@ -329,21 +447,42 @@ app.use('/api', (_request, response) => {
 
 app.use((error, _request, response, _next) => {
   const status = Number(error.statusCode) >= 400 ? Number(error.statusCode) : 500
-  if (status >= 500) console.error('[fastbuild]', error)
-  response.status(status).json({ error: error.message || '服务器内部错误' })
+  if (status >= 500) {
+    // 内部错误只进日志，不回显堆栈/路径等细节。
+    console.error('[fastbuild]', error)
+    response.status(status).json({ error: '本地服务处理请求失败，请查看服务日志' })
+    return
+  }
+  response.status(status).json({ error: error.message || '请求无法处理' })
 })
 
 function parsePort() {
+  const normalize = (value) => {
+    const parsed = Number.parseInt(value, 10)
+    return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? parsed : null
+  }
   const index = process.argv.indexOf('--port')
-  if (index >= 0 && process.argv[index + 1]) return Number(process.argv[index + 1])
-  const fromEnv = Number(process.env.PORT)
-  return Number.isFinite(fromEnv) && fromEnv > 0 ? fromEnv : 47821
+  if (index >= 0) {
+    const fromArg = normalize(process.argv[index + 1])
+    if (fromArg === null) throw new Error(`无效的 --port 参数：${process.argv[index + 1]}`)
+    return fromArg
+  }
+  return normalize(process.env.PORT) ?? 47821
 }
 
 const port = parsePort()
 const server = app.listen(port, '127.0.0.1', () => {
   console.log(`[fastbuild] 服务已启动：http://127.0.0.1:${port}`)
   console.log(`[fastbuild] 数据目录：${appDir()}`)
+})
+
+server.on('error', (error) => {
+  if (error.code === 'EADDRINUSE') {
+    console.error(`[fastbuild] 端口 ${port} 已被占用，请关闭占用它的程序或换一个端口后重试。`)
+  } else {
+    console.error('[fastbuild] 本地服务启动失败：', error)
+  }
+  process.exit(1)
 })
 
 const isSidecar = process.argv.includes('--sidecar') || process.env.FASTBUILD_SIDECAR === '1'

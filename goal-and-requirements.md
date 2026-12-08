@@ -57,6 +57,17 @@ Element Plus 前端，Node.js 服务执行本地构建与 SSH 操作；布局与
 - 不做移动端适配。
 - 不新增部署历史、回退或定时任务。
 
+## Security Boundaries
+
+- 服务只监听 `127.0.0.1`，但这不阻止浏览器跨源请求：接口层只接受回环 Host（拒绝 DNS rebinding）
+  与已知前端来源（Vite `5173`、Tauri 页面），未知 Origin 与跨站请求一律拒绝（403）。
+- Tauri 打包版为 sidecar 生成随机 token（仅经 `--token` 传给自己的子进程），所有 `/api` 请求必须携带；
+  SSE 用 `?token=` 传递。抢占本地端口的进程拿不到 token。
+- 项目名称、项目目录、服务器 IP、服务器目录为接口层必填；服务器目录必须是可定位的绝对路径
+  （`/`、`.`、`..`、`~/...` 与相对路径在部署时直接报错）。
+- 启动命令只允许单行（≤ 500 字符），并在 60s 未退出时按「仍在运行」处理。
+- 生产确认在界面与接口两侧生效：`POST /api/deploys` 对生产项目要求 `confirmProduction: true`。
+
 ## Technology
 
 | Aspect | Choice | Rationale |
