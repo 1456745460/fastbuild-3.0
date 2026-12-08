@@ -5,6 +5,9 @@
   "private": true,
   "type": "module",
   "description": "FastBuild — 快速部署控制台",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "dev": "vite",
     "dev:api": "node server/index.js --port 8787",
@@ -12,6 +15,9 @@
     "build": "vite build",
     "start": "node server/index.js --port 47821",
     "serve": "node server/index.js --port 8787",
+    "check:syntax": "node scripts/check-syntax.mjs",
+    "test": "node --test",
+    "check": "npm run check:syntax && npm test",
     "sidecar": "node scripts/build-sidecar.mjs",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
