@@ -41,6 +41,8 @@ const pendingLines = []
 let flushTimer = 0
 let scrollFrame = 0
 let flushing = false
+let logSeq = 0
+let streamSeq = 0
 
 const running = computed(() => status.value === 'running' || status.value === 'stopping')
 const isUploading = computed(() => progress.value.phase === 'upload')
@@ -55,7 +57,10 @@ const statusText = computed(() => {
   if (status.value === 'stopped') return statusMessage.value || '部署已停止'
   if (status.value === 'stopping') return '正在停止...'
   if (artifactDialog.value.visible) return '等待选择上传产物...'
-  if (isUploading.value) return '正在上传构建产物...'
+  const phase = progress.value.phase
+  if (phase === 'upload') return '正在上传构建产物...'
+  if (phase === 'publish') return '正在切换线上版本...'
+  if (phase === 'start') return '正在执行启动命令...'
   return '正在构建...'
 })
 
@@ -72,7 +77,8 @@ const logCount = computed(() => logs.value.length)
 const artifactCandidates = computed(() => artifactDialog.value.candidates)
 
 function queueLog(line) {
-  pendingLines.push({ text: line, tone: lineTone(line) })
+  logSeq += 1
+  pendingLines.push({ id: logSeq, text: line, tone: lineTone(line) })
   if (!flushTimer && !flushing) flushTimer = setTimeout(flushLogs, FLUSH_INTERVAL_MS)
 }
 
@@ -154,6 +160,7 @@ function handleEvent(type, data) {
   if (type === 'done') {
     status.value = data.status
     statusMessage.value = data.message
+    stopping.value = false
     progress.value = {
       ...progress.value,
       percent: data.status === 'success' ? 100 : progress.value.percent,
@@ -166,9 +173,26 @@ function handleEvent(type, data) {
   }
 }
 
-function subscribe() {
+async function subscribe() {
+  streamSeq += 1
+  const current = streamSeq
   source?.close()
-  source = eventStream(`/deploys/${deployId.value}/events`)
+  source = null
+  let next
+  try {
+    next = await eventStream(`/deploys/${deployId.value}/events`)
+  } catch {
+    return
+  }
+  if (disposed || current !== streamSeq) {
+    try {
+      next.close()
+    } catch {
+      /* 已关闭 */
+    }
+    return
+  }
+  source = next
   for (const type of [
     'state',
     'log',
@@ -177,7 +201,7 @@ function subscribe() {
     'artifact-resolved',
     'done',
   ]) {
-    source.addEventListener(type, (event) => {
+    next.addEventListener(type, (event) => {
       try {
         handleEvent(type, JSON.parse(event.data))
       } catch {
@@ -185,6 +209,25 @@ function subscribe() {
       }
     })
   }
+}
+
+function resetState() {
+  logs.value = []
+  pendingLines.length = 0
+  progress.value = { current: 0, total: 0, phase: '', percent: 0 }
+  status.value = 'running'
+  statusMessage.value = ''
+  stopping.value = false
+  artifactRequest.value = null
+  artifactDialog.value = {
+    visible: false,
+    projectName: '',
+    projectDir: '',
+    candidates: [],
+    selected: '',
+    submitting: false,
+  }
+  session.value = null
 }
 
 async function connect() {
@@ -195,8 +238,9 @@ async function connect() {
     status.value = data.session.status
     statusMessage.value = data.session.message || ''
     if (data.session.project) progress.value = { ...progress.value }
-    subscribe()
+    await subscribe()
   } catch (error) {
+    if (disposed) return
     status.value = 'failed'
     statusMessage.value = error.message
     queueLog(`✗ ${error.message}`)
@@ -204,6 +248,14 @@ async function connect() {
 }
 
 onMounted(connect)
+
+// /deploy/A → /deploy/B 会复用同一个组件：必须重新拉会话与订阅，否则一直显示 A 的日志。
+watch(deployId, (current, previous) => {
+  if (current === previous) return
+  stopStream()
+  resetState()
+  connect()
+})
 
 function stopStream() {
   source?.close()
@@ -359,8 +411,8 @@ async function copyLogs() {
         <div ref="logBody" class="log-body">
           <div v-if="!logs.length" class="empty-state">等待部署输出...</div>
           <div
-            v-for="(line, index) in logs"
-            :key="index"
+            v-for="line in logs"
+            :key="line.id"
             class="log-line"
             :class="line.tone ? `log-line--${line.tone}` : ''"
           >{{ line.text || ' ' }}</div>

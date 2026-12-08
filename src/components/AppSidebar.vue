@@ -1,6 +1,7 @@
 <script setup>
 import { useRoute } from 'vue-router'
 import { Cpu, Files, Grid, Monitor } from '@element-plus/icons-vue'
+import { APP_NAME, APP_SUBTITLE, APP_VERSION } from '../../shared/app-info.js'
 
 const route = useRoute()
 
@@ -22,8 +23,8 @@ const items = [
           </svg>
         </span>
         <div>
-          <div class="brand__name">FastBuild</div>
-          <div class="brand__sub">快速部署控制台</div>
+          <div class="brand__name">{{ APP_NAME }}</div>
+          <div class="brand__sub">{{ APP_SUBTITLE }}</div>
         </div>
       </div>
     </div>
@@ -45,7 +46,7 @@ const items = [
     <div class="sidebar__spacer" />
 
     <div class="sidebar__footer">
-      <span class="version">v3.0.0</span>
+      <span class="version">v{{ APP_VERSION }}</span>
       <span>本机运行</span>
     </div>
   </aside>

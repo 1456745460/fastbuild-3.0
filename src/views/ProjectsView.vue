@@ -132,9 +132,12 @@ function projectRowFromEvent(event) {
   const target = event.target
   if (!(target instanceof Element)) return null
   const row = target.closest('tr.el-table__row')
-  if (!row?.parentElement) return null
-  const index = Array.from(row.parentElement.rows).indexOf(row)
-  const project = filteredProjects.value[index]
+  if (!row) return null
+  // 用行内的项目 id 定位，不再靠“第几行”推算：表格排序/虚拟滚动或固定列都不会错位。
+  const projectId = row.querySelector('[data-project-id]')?.getAttribute('data-project-id') || ''
+  const project = projectId
+    ? filteredProjects.value.find((item) => item.id === projectId)
+    : null
   return project ? { row, project } : null
 }
 
@@ -254,7 +257,11 @@ async function deploy(project) {
 
   startingId.value = project.id
   try {
-    const data = await api.post('/deploys', { projectId: project.id })
+    // confirmProduction 是给接口层的明确意图：生产项目必须带它才会被接受。
+    const data = await api.post('/deploys', {
+      projectId: project.id,
+      confirmProduction: true,
+    })
     router.push(`/deploy/${data.session.id}`)
   } catch (error) {
     if (error.status === 409) ElMessage.warning(error.message)
@@ -296,7 +303,7 @@ async function deploy(project) {
         >
           <el-table-column label="项目名称" min-width="230">
             <template #default="{ row }">
-              <div class="name-cell">
+              <div class="name-cell" :data-project-id="row.id">
                 <span
                   class="drag-handle"
                   :class="{ 'is-disabled': searching }"

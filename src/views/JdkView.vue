@@ -69,7 +69,8 @@ onMounted(() => {
             :class="{ 'is-indeterminate': scanning && !store.jdkScan.total }"
             :style="{ width: `${progress}%` }"
           />
-        </div>      </div>
+        </div>
+      </div>
 
       <div class="jdk-note">
         点击「扫描 JDK」自动检测本机安装的所有 JDK：JAVA_HOME、PATH、常见安装目录以及系统

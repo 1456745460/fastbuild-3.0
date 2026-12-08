@@ -3,7 +3,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh } from '@element-plus/icons-vue'
 import { api } from '../../api/client.js'
-import { formatSize } from '../../store.js'
+import { formatSize } from '../../../shared/format.js'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },

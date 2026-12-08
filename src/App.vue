@@ -10,6 +10,9 @@ const ready = ref(false)
 const startupFailed = ref(false)
 let pollTimer = null
 
+// 窗口不可见时不轮询；可见间隔也放宽，Tauri 常驻时不必每 5s 唤醒一次。
+const POLL_INTERVAL_MS = 8000
+
 const showBanner = computed(
   () =>
     activeSession.value &&
@@ -32,6 +35,7 @@ async function waitForServer() {
 }
 
 async function pollActive() {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
   try {
     const data = await api.get('/deploys/active')
     activeSession.value = data.session
@@ -40,14 +44,20 @@ async function pollActive() {
   }
 }
 
+function onVisibilityChange() {
+  if (document.visibilityState === 'visible') pollActive()
+}
+
 onMounted(async () => {
   await waitForServer()
   await pollActive()
-  pollTimer = setInterval(pollActive, 5000)
+  pollTimer = setInterval(pollActive, POLL_INTERVAL_MS)
+  document.addEventListener('visibilitychange', onVisibilityChange)
 })
 
 onBeforeUnmount(() => {
   if (pollTimer) clearInterval(pollTimer)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
 })
 </script>
 
