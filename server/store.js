@@ -24,10 +24,11 @@ const PROJECT_FIELDS = [
 
 const SERVER_FIELDS = ['name', 'server_ip', 'server_port', 'username', 'password', 'id']
 
+// 留空时由部署流程自动探测（~/maven、~/.m2/settings.xml、PATH 中的 mvn）。
 export const DEFAULT_MAVEN = {
-  repo_dir: '/Users/wangbingbing/maven',
-  settings_file: '/Users/wangbingbing/maven_config/settings_aliyun.xml',
-  mvn_command: '/opt/homebrew/bin/mvn',
+  repo_dir: '',
+  settings_file: '',
+  mvn_command: '',
 }
 
 function readJsonFile(file, fallback) {
@@ -93,7 +94,11 @@ export function normalizeProject(item) {
   project.username = String(project.username || '')
   project.password = String(project.password || '')
   project.server_dir = String(project.server_dir ?? '.')
+  // 启动命令直通远端 shell：只允许单行，避免意外注入多行脚本。
   project.startup_command = String(project.startup_command || '')
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+    .slice(0, 500)
   project.jdk_path = String(project.jdk_path || '')
   project.project_type = ['auto', 'springboot', 'vite'].includes(project.project_type)
     ? project.project_type
@@ -143,10 +148,11 @@ export function loadMaven() {
   if (!fs.existsSync(MAVEN_FILE)) return { ...DEFAULT_MAVEN }
   try {
     const data = readJsonFile(MAVEN_FILE, {})
+    // 尊重用户保存的空值（空 = 交给自动探测），不再把默认值回填到界面上。
     return {
-      repo_dir: data.repo_dir || DEFAULT_MAVEN.repo_dir,
-      settings_file: data.settings_file || DEFAULT_MAVEN.settings_file,
-      mvn_command: data.mvn_command || DEFAULT_MAVEN.mvn_command,
+      repo_dir: String(data.repo_dir || ''),
+      settings_file: String(data.settings_file || ''),
+      mvn_command: String(data.mvn_command || ''),
     }
   } catch {
     return { ...DEFAULT_MAVEN }

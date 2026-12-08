@@ -23,12 +23,17 @@ export function connectServer(config, { timeout = CONNECT_TIMEOUT_MS } = {}) {
       client.end()
       reject(connectionError(error))
     }
+    // ssh2 的 Client 是 EventEmitter：ready 之后若再 emit 'error' 而没有监听器，
+    // 会抛未捕获异常直接带走整个本地服务。这里保留常驻监听。
+    client.on('error', (error) => {
+      if (settled) return
+      fail(error)
+    })
     client.once('ready', () => {
       if (settled) return
       settled = true
       resolve(client)
     })
-    client.once('error', fail)
     try {
       client.connect({
         host: config.server_ip,
@@ -44,7 +49,7 @@ export function connectServer(config, { timeout = CONNECT_TIMEOUT_MS } = {}) {
   })
 }
 
-export function execRemote(client, command, { onLine, signal } = {}) {
+export function execRemote(client, command, { onLine, signal, timeoutMs = 0 } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new Error('部署已停止'))
@@ -60,6 +65,7 @@ export function execRemote(client, command, { onLine, signal } = {}) {
       let pending = ''
       let stderrPending = ''
       let finished = false
+      let timer = 0
 
       const flush = (force = false) => {
         if (!onLine) return
@@ -68,10 +74,23 @@ export function execRemote(client, command, { onLine, signal } = {}) {
         for (const line of lines) {
           if (line.length) onLine(line.replace(/\r$/, ''))
         }
-        if (force && pending) {
-          onLine(pending.replace(/\r$/, ''))
-          pending = ''
+      }
+
+      const cleanup = () => {
+        if (timer) clearTimeout(timer)
+        timer = 0
+        signal?.removeEventListener('abort', abort)
+      }
+
+      const settle = (code, timedOut) => {
+        if (finished) return
+        finished = true
+        cleanup()
+        if (onLine) {
+          flush(true)
+          if (stderrPending) onLine(stderrPending.replace(/\r$/, ''))
         }
+        resolve({ code: code ?? 0, stdout, stderr, timedOut })
       }
 
       const abort = () => {
@@ -80,12 +99,24 @@ export function execRemote(client, command, { onLine, signal } = {}) {
         } catch {
           /* 连接已关闭 */
         }
-        if (!finished) {
-          finished = true
-          reject(new Error('部署已停止'))
-        }
+        if (finished) return
+        finished = true
+        cleanup()
+        reject(new Error('部署已停止'))
       }
       signal?.addEventListener('abort', abort, { once: true })
+
+      // 启动命令这类长驻进程不会自己结束：到点就断开输出并按成功处理。
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          try {
+            stream.close()
+          } catch {
+            /* 已关闭 */
+          }
+          settle(0, true)
+        }, timeoutMs)
+      }
 
       stream.on('data', (chunk) => {
         const text = chunk.toString('utf8')
@@ -108,19 +139,10 @@ export function execRemote(client, command, { onLine, signal } = {}) {
       stream.on('error', (streamError) => {
         if (finished) return
         finished = true
-        signal?.removeEventListener('abort', abort)
+        cleanup()
         reject(streamError)
       })
-      stream.on('close', (code) => {
-        if (finished) return
-        finished = true
-        signal?.removeEventListener('abort', abort)
-        if (onLine) {
-          flush(true)
-          if (stderrPending) onLine(stderrPending.replace(/\r$/, ''))
-        }
-        resolve({ code: code ?? 0, stdout, stderr })
-      })
+      stream.on('close', (code) => settle(code, false))
     })
   })
 }

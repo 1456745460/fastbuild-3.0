@@ -2,7 +2,18 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { expandHome } from './paths.js'
 
-const SKIP_DIRS = new Set(['node_modules', '.git', '.svn', '.hg', 'target', 'dist', 'build'])
+// 'build' 不再跳过：application-*.yml 也可能在名为 build 的源码目录里。
+const SKIP_DIRS = new Set([
+  'node_modules',
+  '.git',
+  '.svn',
+  '.hg',
+  '.gradle',
+  '.idea',
+  'target',
+  'dist',
+])
+const MAX_SCAN_DEPTH = 8
 
 export function detectProjectType(projectDir, configuredType = 'auto') {
   const directory = expandHome(projectDir)
@@ -13,34 +24,37 @@ export function detectProjectType(projectDir, configuredType = 'auto') {
   throw new Error('无法识别项目类型，请确认存在 pom.xml、build.gradle 或 package.json')
 }
 
-export function scanBuildTargets(projectDir, projectType) {
+/** 异步扫描：同步递归会卡住整个本地服务（日志/进度/停止按钮都会失去响应）。 */
+export async function scanBuildTargets(projectDir, projectType) {
   const actualType = detectProjectType(projectDir, projectType)
+  const directory = expandHome(projectDir)
   return actualType === 'springboot'
-    ? scanSpringProfiles(expandHome(projectDir))
-    : scanViteScripts(expandHome(projectDir))
+    ? scanSpringProfiles(directory)
+    : scanViteScripts(directory)
 }
 
-function scanSpringProfiles(projectDir) {
+async function scanSpringProfiles(projectDir) {
   const found = new Set(['default'])
   const pattern = /^application-([^.]+)\.ya?ml$/
-  const walk = (directory) => {
+  const walk = async (directory, depth) => {
+    if (depth > MAX_SCAN_DEPTH) return
     let entries
     try {
-      entries = fs.readdirSync(directory, { withFileTypes: true })
+      entries = await fs.promises.readdir(directory, { withFileTypes: true })
     } catch {
       return
     }
     for (const entry of entries) {
       if (entry.isDirectory()) {
         if (SKIP_DIRS.has(entry.name)) continue
-        walk(path.join(directory, entry.name))
+        await walk(path.join(directory, entry.name), depth + 1)
         continue
       }
       const match = pattern.exec(entry.name)
       if (match) found.add(match[1])
     }
   }
-  walk(projectDir)
+  await walk(projectDir, 0)
   return [...found].sort((a, b) => {
     if (a === 'default') return -1
     if (b === 'default') return 1
@@ -48,11 +62,11 @@ function scanSpringProfiles(projectDir) {
   })
 }
 
-function scanViteScripts(projectDir) {
+async function scanViteScripts(projectDir) {
   const packageJson = path.join(projectDir, 'package.json')
-  if (!fs.existsSync(packageJson)) return ['build']
   try {
-    const data = JSON.parse(fs.readFileSync(packageJson, 'utf8'))
+    const raw = await fs.promises.readFile(packageJson, 'utf8')
+    const data = JSON.parse(raw)
     const scripts = data.scripts && typeof data.scripts === 'object' ? Object.keys(data.scripts) : []
     const buildScripts = scripts.filter((name) => name === 'build' || name.startsWith('build:'))
     if (!buildScripts.length) return ['build']

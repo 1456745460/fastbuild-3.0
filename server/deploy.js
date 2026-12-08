@@ -6,10 +6,19 @@ import path from 'node:path'
 import archiver from 'archiver'
 import { detectProjectType } from './detector.js'
 import { expandHome } from './paths.js'
-import { buildSpringbootPublishCommand, buildVitePublishCommand, shellQuote } from './shell.js'
+import { resolveRemoteDir } from './remote-dir.js'
+import {
+  buildSpringbootPublishCommand,
+  buildStaleUploadCleanup,
+  buildVitePublishCommand,
+  shellQuote,
+} from './shell.js'
 import { closeQuietly, connectServer, execRemote, openSftp, uploadFile } from './ssh.js'
 
 const posix = path.posix
+
+// 启动命令若是常驻进程，远端 exec 不会自己结束：到点断开输出并按启动成功处理。
+const STARTUP_COMMAND_TIMEOUT_MS = 60000
 
 export class ArtifactSelectionRequired extends Error {
   constructor(candidates) {
@@ -20,7 +29,7 @@ export class ArtifactSelectionRequired extends Error {
 
 function backupTimestamp(date = new Date()) {
   const pad = (value) => String(value).padStart(2, '0')
-  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}${pad(date.getHours())}${pad(date.getMinutes())}`
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
 }
 
 function findInPath(command) {
@@ -240,13 +249,18 @@ function runProcess(command, cwd, env, { log, signal }) {
   })
 }
 
-function walkJars(projectDir) {
+const WALK_SKIP_DIRS = new Set(['node_modules', '.git', '.svn', '.hg', '.gradle', '.idea', 'dist'])
+const WALK_MAX_DEPTH = 8
+
+/** 异步遍历：同步递归会阻塞事件循环，日志、进度与「停止部署」都会卡住。 */
+async function walkJars(projectDir) {
   const jars = []
   const seen = new Set()
-  const walk = (directory) => {
+  const walk = async (directory, depth) => {
+    if (depth > WALK_MAX_DEPTH) return
     let entries
     try {
-      entries = fs.readdirSync(directory, { withFileTypes: true })
+      entries = await fs.promises.readdir(directory, { withFileTypes: true })
     } catch {
       return
     }
@@ -262,14 +276,15 @@ function walkJars(projectDir) {
         seen.add(resolved)
         jars.push(resolved)
       }
+      return
     }
     for (const entry of entries) {
       if (!entry.isDirectory()) continue
-      if (['node_modules', '.git', '.svn', '.hg'].includes(entry.name)) continue
-      walk(path.join(directory, entry.name))
+      if (WALK_SKIP_DIRS.has(entry.name)) continue
+      await walk(path.join(directory, entry.name), depth + 1)
     }
   }
-  walk(projectDir)
+  await walk(projectDir, 0)
   return jars.sort((a, b) => {
     const left = `${path.dirname(a)}/${path.basename(a)}`
     const right = `${path.dirname(b)}/${path.basename(b)}`
@@ -278,7 +293,7 @@ function walkJars(projectDir) {
 }
 
 export function artifactIdentifier(projectDir, artifact) {
-  const resolved = path.resolve(artifact)
+  const resolved = path.resolve(expandHome(artifact))
   const relative = path.relative(projectDir, resolved)
   if (relative && !relative.startsWith('..') && !path.isAbsolute(relative)) {
     return relative.split(path.sep).join('/')
@@ -308,11 +323,32 @@ function zipDirectory(sourceDir, outputFile) {
   return new Promise((resolve, reject) => {
     const output = fs.createWriteStream(outputFile)
     const archive = archiver('zip', { zlib: { level: 9 } })
-    output.on('close', () => resolve())
-    output.on('error', reject)
-    archive.on('error', reject)
+    let settled = false
+    const fail = (error) => {
+      if (settled) return
+      settled = true
+      // 不关流会留下半成品 zip 与未释放的 fd。
+      try {
+        output.destroy()
+      } catch {
+        /* 已关闭 */
+      }
+      try {
+        if (fs.existsSync(outputFile)) fs.unlinkSync(outputFile)
+      } catch {
+        /* 清理失败不影响错误上报 */
+      }
+      reject(error)
+    }
+    output.on('close', () => {
+      if (settled) return
+      settled = true
+      resolve()
+    })
+    output.on('error', fail)
+    archive.on('error', fail)
     archive.on('warning', (error) => {
-      if (error.code !== 'ENOENT') reject(error)
+      if (error.code !== 'ENOENT') fail(error)
     })
     archive.pipe(output)
     archive.directory(sourceDir, false)
@@ -341,8 +377,11 @@ export class BuildDeployService {
   async run(rawConfig) {
     const config = { ...rawConfig }
     this.lastConfig = config
-    const projectDir = path.resolve(expandHome(config.project_dir))
+    const rawProjectDir = String(config.project_dir || '').trim()
+    if (!rawProjectDir) throw new Error('项目目录不能为空，请先编辑项目填写本地目录')
+    const projectDir = path.resolve(expandHome(rawProjectDir))
     if (!fs.existsSync(projectDir)) throw new Error(`项目目录不存在：${projectDir}`)
+    if (!fs.statSync(projectDir).isDirectory()) throw new Error(`项目目录不是目录：${projectDir}`)
 
     const projectType = detectProjectType(projectDir, config.project_type)
     this.log(`项目类型：${projectType}`)
@@ -416,7 +455,7 @@ export class BuildDeployService {
       await runProcess(command, projectDir, env, { log: this.log, signal: this.signal })
     }
 
-    const jars = walkJars(projectDir)
+    const jars = await walkJars(projectDir)
     if (!jars.length) throw new Error('未找到 Spring Boot jar 产物')
     if (jars.length === 1) {
       config.selected_artifact = artifactIdentifier(projectDir, jars[0])
@@ -451,7 +490,7 @@ export class BuildDeployService {
     const { npmCommand, env } = this.buildNodeEnv()
     this.log(`使用 npm：${npmCommand}`)
     this.log(`前端构建命令：npm run ${scriptName}`)
-    await runProcess([npmCommand, 'install'], projectDir, env, { log: this.log, signal: this.signal })
+    await this.ensureNodeModules(projectDir, env, npmCommand)
     await runProcess([npmCommand, 'run', scriptName], projectDir, env, {
       log: this.log,
       signal: this.signal,
@@ -465,6 +504,56 @@ export class BuildDeployService {
     return output
   }
 
+  /**
+   * 依赖未变化时跳过安装：每次部署都 npm install 既慢又会改动 node_modules。
+   * package.json / lockfile 的 size+mtime 变化后才重装，有 lockfile 时用更可复现的 npm ci。
+   */
+  async ensureNodeModules(projectDir, env, npmCommand) {
+    const modulesDir = path.join(projectDir, 'node_modules')
+    const marker = path.join(modulesDir, '.fastbuild-install.json')
+    const sources = [
+      path.join(projectDir, 'package.json'),
+      ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock']
+        .map((name) => path.join(projectDir, name))
+        .find((file) => fs.existsSync(file)) || '',
+    ].filter(Boolean)
+    let fingerprint = ''
+    try {
+      fingerprint = sources
+        .map((file) => {
+          const stat = fs.statSync(file)
+          return `${path.basename(file)}:${stat.size}:${Math.trunc(stat.mtimeMs)}`
+        })
+        .join('|')
+    } catch {
+      fingerprint = ''
+    }
+    const hasLockfile = sources.length > 1
+    if (fs.existsSync(modulesDir) && fingerprint) {
+      try {
+        const previous = JSON.parse(fs.readFileSync(marker, 'utf8'))
+        if (previous?.fingerprint === fingerprint) {
+          this.log('前端依赖未变化，跳过 npm install。')
+          return
+        }
+      } catch {
+        /* 标记缺失或损坏时重新安装 */
+      }
+    }
+    const installArgs = hasLockfile ? ['ci'] : ['install']
+    this.log(`安装前端依赖：npm ${installArgs.join(' ')}`)
+    await runProcess([npmCommand, ...installArgs], projectDir, env, {
+      log: this.log,
+      signal: this.signal,
+    })
+    try {
+      fs.mkdirSync(modulesDir, { recursive: true })
+      fs.writeFileSync(marker, JSON.stringify({ fingerprint }), 'utf8')
+    } catch {
+      /* 写标记失败只影响下次是否重装 */
+    }
+  }
+
   resolveGradleWrapper(projectDir) {
     const names = process.platform === 'win32' ? ['gradlew.bat', 'gradlew'] : ['gradlew', 'gradlew.bat']
     for (const name of names) {
@@ -475,15 +564,11 @@ export class BuildDeployService {
   }
 
   async deploy(config, artifact, projectType) {
-    if (!String(config.server_dir || '').trim()) throw new Error('服务器目录不能为空')
-    const remoteDir = posix.normalize(String(config.server_dir).trim())
-    if (projectType === 'vite' && ['/', '.', '..'].includes(remoteDir)) {
-      throw new Error('Vue 服务器目录必须是可单独改名的目录')
-    }
+    const remoteDir = resolveRemoteDir(config.server_dir)
 
     const timestamp = backupTimestamp()
     const token = crypto.randomUUID().replaceAll('-', '')
-    let backupPath = `${remoteDir}.bak_${timestamp}`
+    let backupPath = ''
     let remoteArtifact = ''
     let remoteArchive = ''
     let preparedDir = ''
@@ -497,14 +582,25 @@ export class BuildDeployService {
       remoteArchive = posix.join(parentDir, `.${baseName}.upload_${token}.zip`)
       preparedDir = posix.join(parentDir, `.${baseName}.deploy_${token}`)
       cleanupPaths = [remoteArchive, preparedDir]
-      prepareCommand = `mkdir -p -- ${shellQuote(parentDir)}`
+      backupPath = `${remoteDir}.bak_${timestamp}`
+      prepareCommand =
+        `mkdir -p -- ${shellQuote(parentDir)}; ` +
+        buildStaleUploadCleanup(
+          [
+            posix.join(parentDir, `.${baseName}.upload_`),
+            posix.join(parentDir, `.${baseName}.deploy_`),
+          ],
+          { recursive: true },
+        )
       publishCommand = buildVitePublishCommand(remoteDir, remoteArchive, preparedDir, backupPath)
     } else {
       remoteArtifact = posix.join(remoteDir, path.basename(artifact))
       remoteArchive = posix.join(remoteDir, `.${path.basename(artifact)}.upload_${token}`)
       cleanupPaths = [remoteArchive]
       backupPath = `${remoteArtifact}.bak_${timestamp}`
-      prepareCommand = `mkdir -p -- ${shellQuote(remoteDir)}`
+      prepareCommand =
+        `mkdir -p -- ${shellQuote(remoteDir)}; ` +
+        buildStaleUploadCleanup([posix.join(remoteDir, `.${path.basename(artifact)}.upload_`)])
       publishCommand = buildSpringbootPublishCommand(remoteArtifact, remoteArchive, backupPath)
     }
 
@@ -526,9 +622,11 @@ export class BuildDeployService {
       closeQuietly(this.sftp)
       this.sftp = null
 
+      this.progress(total, total, 'publish')
       await this.execRemote(publishCommand)
       await this.cleanupRemote(cleanupPaths)
       cleanupPaths = []
+      this.progress(total, total, 'start')
       await this.startRemote(remoteDir, projectType, String(config.startup_command || '').trim())
     } finally {
       if (this.sftp) {
@@ -554,13 +652,14 @@ export class BuildDeployService {
 
   async cleanupRemote(paths) {
     if (!paths.length) return
+    const command = `rm -rf -- ${paths.map(shellQuote).join(' ')}`
     try {
-      const result = await execRemote(this.client, `rm -rf -- ${paths.map(shellQuote).join(' ')}`, {
-        signal: this.signal,
-      })
-      if (result.code !== 0) this.log('清理服务器临时部署文件失败。')
+      const result = await execRemote(this.client, command, { signal: this.signal })
+      if (result.code !== 0) {
+        this.log('清理服务器临时部署文件失败，下次部署前会自动重试清理。')
+      }
     } catch (error) {
-      this.log(`清理服务器临时部署文件失败：${error.message}`)
+      this.log(`清理服务器临时部署文件失败（${paths.join(' ')}）：${error.message}`)
     }
   }
 
@@ -570,6 +669,20 @@ export class BuildDeployService {
       else this.log('未填写启动脚本命令，已完成构建产物上传。')
       return
     }
-    await this.execRemote(`cd ${shellQuote(remoteDir)} && ${startupCommand}`)
+    this.log(`remote$ cd ${shellQuote(remoteDir)} && ${startupCommand}`)
+    const result = await execRemote(this.client, `cd ${shellQuote(remoteDir)} && ${startupCommand}`, {
+      onLine: this.log,
+      signal: this.signal,
+      timeoutMs: STARTUP_COMMAND_TIMEOUT_MS,
+    })
+    if (result.timedOut) {
+      // 启动命令很可能是常驻进程（java -jar / node server），不会自己退出。
+      this.log(`启动命令在 ${STARTUP_COMMAND_TIMEOUT_MS / 1000}s 内未退出，已断开输出（视为启动成功）。`)
+      return
+    }
+    if (result.code !== 0) {
+      if (this.signal.aborted) throw new Error('部署已停止')
+      throw new Error(`启动命令执行失败，退出码：${result.code}`)
+    }
   }
 }

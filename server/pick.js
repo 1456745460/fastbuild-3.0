@@ -25,13 +25,25 @@ function runTool(file, args, timeout = 300000) {
   })
 }
 
+// 系统对话框是模态的：串行化请求，避免多个页面/重试同时弹出多个对话框。
+let pickChain = Promise.resolve()
+function serialize(task) {
+  const run = pickChain.then(task, task)
+  pickChain = run.catch(() => {})
+  return run
+}
+
 function normalizePickedPath(value) {
   if (!value) return null
   if (value.length > 1 && value.endsWith('/')) return value.replace(/\/+$/, '')
   return value
 }
 
-export async function pickDirectory(prompt = '选择目录') {
+export function pickDirectory(prompt = '选择目录') {
+  return serialize(() => pickDirectoryOnce(prompt))
+}
+
+async function pickDirectoryOnce(prompt) {
   if (process.platform === 'darwin') {
     const script = `POSIX path of (choose folder with prompt ${appleScriptString(prompt)})`
     const result = await runTool('osascript', ['-e', script])
@@ -51,7 +63,11 @@ export async function pickDirectory(prompt = '选择目录') {
   return { path: normalizePickedPath(result.path), canceled: result.canceled }
 }
 
-export async function pickFile(prompt = '选择文件', filters = []) {
+export function pickFile(prompt = '选择文件', filters = []) {
+  return serialize(() => pickFileOnce(prompt, filters))
+}
+
+async function pickFileOnce(prompt, filters) {
   if (process.platform === 'darwin') {
     const typeClause = filters.length
       ? ` of type {${filters.map((filter) => appleScriptString(filter)).join(', ')}}`

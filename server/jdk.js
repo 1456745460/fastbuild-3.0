@@ -67,7 +67,11 @@ function systemJavaHomes() {
       resolve([])
       return
     }
-    execFile('/usr/libexec/java_home', ['-V'], { encoding: 'utf8' }, (_error, _stdout, stderr) => {
+    execFile(
+      '/usr/libexec/java_home',
+      ['-V'],
+      { encoding: 'utf8', timeout: 5000 },
+      (_error, _stdout, stderr) => {
       const homes = []
       for (const line of String(stderr || '').split('\n')) {
         if (!line.includes('/Contents/Home')) continue
@@ -76,7 +80,8 @@ function systemJavaHomes() {
         if (candidate) homes.push(candidate)
       }
       resolve(homes)
-    })
+      },
+    )
   })
 }
 
@@ -86,7 +91,8 @@ export async function scanJdk(onProgress) {
   for (const baseDir of commonDirs()) {
     if (!fs.existsSync(baseDir)) continue
     try {
-      for (const entry of fs.readdirSync(baseDir)) candidates.push(path.join(baseDir, entry))
+      const entries = await fs.promises.readdir(baseDir)
+      for (const entry of entries) candidates.push(path.join(baseDir, entry))
     } catch {
       /* 目录不可读 */
     }
