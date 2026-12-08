@@ -3,7 +3,7 @@
 # FastBuild — macOS 一键打包（Tauri .app）
 #
 # 流程：检查环境 → 安装依赖（首次）→ npm run tauri:build
-#       （自动 vite build + sidecar 打包）→ 固定身份签名 → 打印产物。
+#       （自动 vite build + sidecar 打包）→ 固定身份签名 → 打印产物 → 打开 Finder。
 #
 # 签名说明：优先使用固定签名身份（默认 FastBuild Dev，由
 # scripts/make-signing-identity.sh 一次性创建）。ad-hoc 签名每次构建都会换身份，
@@ -16,6 +16,7 @@
 #   ./build_macos.sh --install    # 打包后覆盖安装到 /Applications
 #   ./build_macos.sh --no-sign    # 跳过签名
 #   ./build_macos.sh --open       # 打完直接打开 App
+#   ./build_macos.sh --no-finder  # 打完后不自动在 Finder 里打开产物目录
 #   ./build_macos.sh --help
 #
 set -euo pipefail
@@ -28,6 +29,7 @@ DMG=0
 SIGN=1
 LAUNCH=0
 INSTALL=0
+FINDER=1
 SIGN_IDENTITY="${FASTBUILD_SIGN_IDENTITY:-FastBuild Dev}"
 
 if [ -t 1 ]; then
@@ -38,7 +40,7 @@ else
 fi
 
 usage() {
-  sed -n '3,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '3,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 step() { printf '\n%s▸ %s%s\n' "$C_TITLE" "$1" "$C_RESET"; }
@@ -55,6 +57,7 @@ while [ $# -gt 0 ]; do
     --install|-i) INSTALL=1 ;;
     --identity=*) SIGN_IDENTITY="${1#*=}" ;;
     --open|-o)    LAUNCH=1 ;;
+    --no-finder)  FINDER=0 ;;
     -h|--help)    usage; exit 0 ;;
     *)            die "未知参数：$1（用 --help 查看用法）" ;;
   esac
@@ -91,7 +94,7 @@ info "目标  ${TRIPLE}（${ARCH}）"
 [ "$NODE_MAJOR" -ge 20 ] || warn "Node 低于 20，Node SEA sidecar 可能打包失败"
 
 # ── 依赖 ────────────────────────────────────────────────────────────────────
-if [ ! -d node_modules ] || [ ! -x node_modules/.bin/tauri ]; then
+if [ ! -d node_modules ] || [ ! -x node_modules/.bin/tauri ] || [ package-lock.json -nt node_modules/.package-lock.json ]; then
   step "安装 npm 依赖"
   npm install
 else
@@ -133,17 +136,28 @@ fi
 # ── 签名 ────────────────────────────────────────────────────────────────────
 # 固定签名身份 → designated requirement 稳定 → 重新打包后 macOS「本地网络」授权依然有效。
 # ad-hoc 签名（--sign -）的 identifier 是派生出来的、cdhash 每次都变，授权必然失配。
+# 不用已弃用的 --deep：先签内层 sidecar，再签 App 外层。
+sign_app() {
+  local identity="$1"
+  local sidecar="$APP_PATH/Contents/MacOS/fastbuild-server"
+  if [ -f "$sidecar" ]; then
+    codesign --force --sign "$identity" "$sidecar" 2>/dev/null \
+      || warn "sidecar 签名失败（不影响本机运行）"
+  fi
+  codesign --force --sign "$identity" "$APP_PATH"
+}
+
 if [ "$SIGN" -eq 1 ]; then
   step "代码签名"
   # 不加 -v：未受信的自签名证书在 -v 下会被过滤，但 codesign 仍能用它签名。
   if security find-identity -p codesigning 2>/dev/null | grep -qF "\"$SIGN_IDENTITY\""; then
-    if codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_PATH" 2>/dev/null; then
-      codesign --verify --deep --strict "$APP_PATH" >/dev/null 2>&1 \
+    if sign_app "$SIGN_IDENTITY" 2>/dev/null; then
+      codesign --verify --strict "$APP_PATH" >/dev/null 2>&1 \
         && info "已用固定身份「${SIGN_IDENTITY}」签名，重新打包不需要重新授权本地网络" \
         || warn "签名完成但校验未通过，本机运行通常仍可用"
     else
       warn "用「${SIGN_IDENTITY}」签名失败，回退 ad-hoc"
-      codesign --force --deep --sign - "$APP_PATH" 2>/dev/null \
+      sign_app - 2>/dev/null \
         || warn "ad-hoc 签名失败，跳过（本机运行一般不受影响）"
     fi
   else
@@ -151,7 +165,7 @@ if [ "$SIGN" -eq 1 ]; then
     dim "  一次性创建固定身份（推荐）：./scripts/make-signing-identity.sh"
     warn "ad-hoc 签名的身份每次构建都会变，App 内会连不上内网服务器（EHOSTUNREACH）"
     dim "  届时到 系统设置 → 隐私与安全性 → 本地网络 把 FastBuild 关掉再打开"
-    codesign --force --deep --sign - "$APP_PATH" 2>/dev/null \
+    sign_app - 2>/dev/null \
       || warn "ad-hoc 签名失败，跳过（本机运行一般不受影响）"
   fi
 fi
@@ -167,7 +181,11 @@ if [ "$INSTALL" -eq 1 ]; then
     osascript -e "tell application \"$PRODUCT\" to quit" >/dev/null 2>&1 || true
     sleep 2
   fi
-  rm -rf "$DEST"
+  if [ -d "$DEST" ]; then
+    rm -rf "$DEST.previous"
+    mv "$DEST" "$DEST.previous"
+    dim "旧版本已保留：$DEST.previous"
+  fi
   cp -R "$APP_PATH" "$DEST"
   info "已安装：$DEST"
 fi
@@ -190,4 +208,16 @@ dim "运行：open \"$APP_PATH\""
 if [ "$LAUNCH" -eq 1 ]; then
   step "打开 App"
   open "$APP_PATH"
+fi
+
+# ── Finder ──────────────────────────────────────────────────────────────────
+# 默认在 Finder 里打开产物目录，方便直接拖拽分发；无 GUI（SSH / CI）时用 --no-finder 跳过。
+if [ "$FINDER" -eq 1 ]; then
+  OUT_DIR="$(cd "$(dirname "$APP_PATH")" && pwd)"
+  step "在 Finder 中打开产物目录"
+  if open "$OUT_DIR" >/dev/null 2>&1; then
+    info "已打开：${OUT_DIR}"
+  else
+    warn "无法打开 Finder，请手动查看：${OUT_DIR}"
+  fi
 fi
