@@ -87,7 +87,10 @@ async function refresh() {
 onMounted(async () => {
   await refresh()
   syncDraggableRows()
-  if (!store.jdkScanned) {
+})
+
+watch(dialogVisible, (open) => {
+  if (open && !store.jdkScanned) {
     scanJdk().catch(() => {
       /* JDK 扫描失败不阻塞项目集使用 */
     })
@@ -273,7 +276,7 @@ async function deploy(project) {
 </script>
 
 <template>
-  <div class="page">
+  <div class="page" :data-prevent-idle-exit="dialogVisible || backupVisible || startingId || keyword || undefined">
     <PageHeader title="项目集管理" description="管理需要构建部署的项目">
       <el-input
         v-model="keyword"

@@ -1,21 +1,56 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tauri::{Manager, RunEvent};
 
 const SERVER_PORT: u16 = 47821;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-struct ServerProcess(Mutex<Option<Child>>);
-
-struct RuntimeInfo {
-    base: String,
+struct ServerProcess {
+    child: Option<Child>,
     token: String,
+    allow_exit: bool,
+    activity: mpsc::Sender<()>,
+}
+
+impl ServerProcess {
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn ensure_started(&mut self) -> Result<(), String> {
+        if let Some(child) = &mut self.child {
+            if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                return Ok(());
+            }
+        }
+        // 休眠期间端口可能已被其它程序占用，先检查再启动，避免误连。
+        TcpListener::bind(("127.0.0.1", SERVER_PORT))
+            .map_err(|_| "本地端口 47821 不可用，请检查是否被占用")?;
+        self.token = random_token(32);
+        self.child = spawn_server(&self.token);
+        let child = self.child.as_mut().ok_or("无法启动本地 FastBuild 服务")?;
+        for _ in 0..60 {
+            if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+                break;
+            }
+            if health(&self.token).is_some() {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        self.stop();
+        Err("本地服务启动失败，请检查端口 47821 是否被占用".into())
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -65,63 +100,108 @@ fn spawn_server(token: &str) -> Option<Child> {
         .ok()
 }
 
-/// 只认带本次 token 的 sidecar：不再用“端口能连上”判断服务是否就绪。
-fn wait_for_server(token: &str) -> bool {
-    let address = match format!("127.0.0.1:{SERVER_PORT}").parse() {
-        Ok(address) => address,
-        Err(_) => return false,
-    };
-    for _ in 0..60 {
-        if let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(250)) {
-            let request = format!(
-                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{SERVER_PORT}\r\n\
-                 X-FastBuild-Token: {token}\r\nConnection: close\r\n\r\n"
-            );
-            if stream.write_all(request.as_bytes()).is_ok() {
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
-                let mut response = String::new();
-                if stream.read_to_string(&mut response).is_ok()
-                    && response.contains("\"app\":\"fastbuild\"")
-                {
-                    return true;
-                }
-            }
-        }
-        thread::sleep(Duration::from_millis(150));
+// 健康检查失败时不能认定为空闲，避免误停仍在执行的部署。
+fn health(token: &str) -> Option<bool> {
+    let address = ([127, 0, 0, 1], SERVER_PORT).into();
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(250)).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(800)))
+        .ok()?;
+    let request = format!(
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{SERVER_PORT}\r\n\
+         X-FastBuild-Token: {token}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut response = String::new();
+    stream.take(8192).read_to_string(&mut response).ok()?;
+    if !response.starts_with("HTTP/1.1 200 ") || !response.contains("\"app\":\"fastbuild\"") {
+        return None;
     }
-    false
+    Some(response.contains("\"idle\":true"))
 }
 
 #[tauri::command]
-fn fastbuild_runtime(state: tauri::State<'_, RuntimeInfo>) -> RuntimeOut {
-    RuntimeOut {
-        base: state.base.clone(),
-        token: state.token.clone(),
+async fn fastbuild_runtime(app: tauri::AppHandle) -> Result<RuntimeOut, String> {
+    // 冷启动在阻塞线程执行。并发请求共用同一个子进程，启动和回收互斥。
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Mutex<ServerProcess>>();
+        let mut server = state.lock().map_err(|e| e.to_string())?;
+        if !cfg!(debug_assertions) {
+            server.ensure_started()?;
+            let _ = server.activity.send(());
+        }
+        Ok(RuntimeOut {
+            base: format!("http://127.0.0.1:{SERVER_PORT}"),
+            token: server.token.clone(),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn fastbuild_visibility(
+    state: tauri::State<'_, Mutex<ServerProcess>>,
+    allow_exit: bool,
+) -> Result<(), String> {
+    let mut server = state.lock().map_err(|e| e.to_string())?;
+    server.allow_exit = allow_exit;
+    let _ = server.activity.send(());
+    Ok(())
+}
+
+fn monitor_idle(app: tauri::AppHandle, activity: mpsc::Receiver<()>) {
+    let state = app.state::<Mutex<ServerProcess>>();
+    while activity.recv().is_ok() {
+        loop {
+            match activity.recv_timeout(IDLE_TIMEOUT) {
+                Ok(()) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            // 仅用户主动最小化或隐藏时才退出。窗口被遮挡、切换焦点时保留界面。
+            let hidden = app.get_webview_window("main").is_some_and(|window| {
+                matches!(window.is_minimized(), Ok(true))
+                    || matches!(window.is_visible(), Ok(false))
+            });
+            let Ok(mut server) = state.lock() else { return };
+            if activity.try_recv().is_ok() {
+                continue;
+            }
+            if let Some(child) = &mut server.child {
+                if !matches!(child.try_wait(), Ok(Some(_))) && health(&server.token) != Some(true) {
+                    continue;
+                }
+                server.stop();
+            }
+            if hidden && server.allow_exit {
+                drop(server);
+                app.exit(0);
+                return;
+            }
+            break;
+        }
     }
 }
 
 fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![fastbuild_runtime])
+        .invoke_handler(tauri::generate_handler![
+            fastbuild_runtime,
+            fastbuild_visibility
+        ])
         .setup(|app| {
-            let token = random_token(32);
-            let child = if cfg!(debug_assertions) {
-                None
-            } else {
-                spawn_server(&token)
-            };
-            app.manage(ServerProcess(Mutex::new(child)));
-            app.manage(RuntimeInfo {
-                base: format!("http://127.0.0.1:{SERVER_PORT}"),
-                token: token.clone(),
-            });
+            let (activity, receiver) = mpsc::channel();
+            app.manage(Mutex::new(ServerProcess {
+                child: None,
+                token: String::new(),
+                allow_exit: false,
+                activity,
+            }));
             if !cfg!(debug_assertions) {
-                thread::spawn(move || {
-                    if !wait_for_server(&token) {
-                        eprintln!("[fastbuild] 本地服务未在预期时间内就绪，请查看系统日志后重试");
-                    }
-                });
+                let handle = app.handle().clone();
+                thread::spawn(move || monitor_idle(handle, receiver));
             }
             Ok(())
         })
@@ -130,13 +210,8 @@ fn main() {
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
-            if let Some(state) = app_handle.try_state::<ServerProcess>() {
-                if let Ok(mut guard) = state.0.lock() {
-                    if let Some(mut child) = guard.take() {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
-                }
+            if let Ok(mut server) = app_handle.state::<Mutex<ServerProcess>>().lock() {
+                server.stop();
             }
         }
     });

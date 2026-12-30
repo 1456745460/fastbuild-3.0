@@ -1,8 +1,10 @@
 import crypto from 'node:crypto'
+import { LogBuffer } from '../shared/log-buffer.js'
 import { BuildDeployService } from './deploy.js'
 import { loadProjects, loadMaven, saveProjects } from './store.js'
 
 const HEARTBEAT_MS = 15000
+const MAX_QUEUED_BYTES = 1024 * 1024
 
 export class DeployBusyError extends Error {
   constructor() {
@@ -18,7 +20,8 @@ export class DeploySession {
     this.projectId = project.id
     this.maven = maven
     this.onSettled = onSettled
-    this.events = []
+    this.logs = new LogBuffer((event) => event.data.line)
+    this.latest = new Map()
     this.clients = new Set()
     this.seq = 0
     this.status = 'running'
@@ -31,6 +34,8 @@ export class DeploySession {
       log: (line) => this.emit('log', { line }),
       progress: (current, total, phase) => {
         const percent = total > 0 ? Math.min(100, Math.round((current / total) * 100)) : 0
+        const previous = this.latest.get('progress')?.data
+        if (previous?.phase === phase && previous.percent === percent && current !== total) return
         this.emit('progress', { current, total, phase, percent })
       },
       selectArtifact: (candidates) => this.requestArtifact(candidates),
@@ -62,19 +67,32 @@ export class DeploySession {
 
   emit(type, data) {
     this.seq += 1
-    const event = { seq: this.seq, type, data, at: new Date().toISOString() }
-    this.events.push(event)
+    const event = { seq: this.seq, type, data }
+    if (type === 'log') {
+      this.logs.push(event)
+    } else {
+      // 重连只需最新状态和进度，产物确认、结束后不再重放旧弹窗。
+      if (type === 'artifact-resolved' || type === 'done') this.latest.delete('artifact-request')
+      this.latest.set(type, event)
+    }
     this.broadcast(event)
     return event
   }
 
   broadcast(event) {
+    if (!this.clients.size) return
     const payload =
       `id: ${event.seq}\n` +
       `event: ${event.type}\n` +
       `data: ${JSON.stringify(event.data)}\n\n`
     for (const response of this.clients) {
       try {
+        // 慢客户端交给 EventSource 按 Last-Event-ID 续传，避免 socket 无限积压。
+        if (response.writableLength > MAX_QUEUED_BYTES) {
+          this.clients.delete(response)
+          response.end()
+          continue
+        }
         response.write(payload)
       } catch {
         this.clients.delete(response)
@@ -93,7 +111,8 @@ export class DeploySession {
     this.clients.add(response)
 
     const lastEventId = Number(request.headers['last-event-id'] || request.query.lastEventId || 0)
-    for (const event of this.events) {
+    const replay = [...this.logs.items, ...this.latest.values()].sort((a, b) => a.seq - b.seq)
+    for (const event of replay) {
       if (event.seq <= lastEventId) continue
       response.write(
         `id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event.data)}\n\n`,
@@ -204,6 +223,7 @@ export class DeploySession {
     if (this.artifactResolver) this.artifactResolver(null)
     this.status = status
     this.message = message
+    this.service = null
     this.emit('done', { status, message })
     this.onSettled?.(this)
     for (const response of this.clients) {

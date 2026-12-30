@@ -3,7 +3,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import archiver from 'archiver'
+import { readLogLines } from './log-lines.js'
 import { detectProjectType } from './detector.js'
 import { expandHome } from './paths.js'
 import { resolveRemoteDir } from './remote-dir.js'
@@ -214,19 +214,11 @@ function runProcess(command, cwd, env, { log, signal }) {
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     let settled = false
-    let buffer = ''
-
-    const emit = (chunk) => {
-      buffer += chunk.toString('utf8')
-      const lines = buffer.split('\n')
-      buffer = lines.pop() ?? ''
-      for (const line of lines) log(line.replace(/\r$/, ''))
-    }
+    const flushOut = readLogLines(child.stdout, log)
+    const flushErr = readLogLines(child.stderr, log)
     const abort = () => killTree(child)
 
     signal.addEventListener('abort', abort, { once: true })
-    child.stdout.on('data', emit)
-    child.stderr.on('data', emit)
     child.on('error', (error) => {
       if (settled) return
       settled = true
@@ -237,7 +229,8 @@ function runProcess(command, cwd, env, { log, signal }) {
       if (settled) return
       settled = true
       signal.removeEventListener('abort', abort)
-      if (buffer.length) log(buffer.replace(/\r$/, ''))
+      flushOut()
+      flushErr()
       if (signal.aborted) {
         reject(new Error('部署已停止'))
       } else if (code !== 0) {
@@ -319,7 +312,8 @@ export function matchSelectedArtifact(projectDir, jars, selectedArtifact) {
   return null
 }
 
-function zipDirectory(sourceDir, outputFile) {
+async function zipDirectory(sourceDir, outputFile) {
+  const { default: archiver } = await import('archiver')
   return new Promise((resolve, reject) => {
     const output = fs.createWriteStream(outputFile)
     const archive = archiver('zip', { zlib: { level: 9 } })
@@ -633,7 +627,7 @@ export class BuildDeployService {
         closeQuietly(this.sftp)
         this.sftp = null
       }
-      if (cleanupPaths.length) await this.cleanupRemote(cleanupPaths)
+      if (this.client && cleanupPaths.length) await this.cleanupRemote(cleanupPaths)
       closeQuietly(this.client)
       this.client = null
     }
@@ -642,7 +636,11 @@ export class BuildDeployService {
   async execRemote(command) {
     if (this.signal.aborted) throw new Error('部署已停止')
     this.log(`remote$ ${command}`)
-    const result = await execRemote(this.client, command, { onLine: this.log, signal: this.signal })
+    const result = await execRemote(this.client, command, {
+      onLine: this.log,
+      signal: this.signal,
+      capture: false,
+    })
     if (result.code !== 0) {
       if (this.signal.aborted) throw new Error('部署已停止')
       throw new Error(`远程命令执行失败，退出码：${result.code}`)
@@ -674,6 +672,7 @@ export class BuildDeployService {
       onLine: this.log,
       signal: this.signal,
       timeoutMs: STARTUP_COMMAND_TIMEOUT_MS,
+      capture: false,
     })
     if (result.timedOut) {
       // 启动命令很可能是常驻进程（java -jar / node server），不会自己退出。

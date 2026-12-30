@@ -1,6 +1,4 @@
-import ssh2 from 'ssh2'
-
-const { Client } = ssh2
+import { readLogLines } from './log-lines.js'
 
 function connectionError(error) {
   const message = error?.message || String(error)
@@ -13,9 +11,10 @@ export const CONNECT_TIMEOUT_MS = 45000
 // 测试连接只需要拿到握手结果，比真实部署短一些，也足以覆盖 10s 级的服务端延迟。
 export const TEST_CONNECT_TIMEOUT_MS = 30000
 
-export function connectServer(config, { timeout = CONNECT_TIMEOUT_MS } = {}) {
+export async function connectServer(config, { timeout = CONNECT_TIMEOUT_MS } = {}) {
+  const { default: ssh2 } = await import('ssh2')
   return new Promise((resolve, reject) => {
-    const client = new Client()
+    const client = new ssh2.Client()
     let settled = false
     const fail = (error) => {
       if (settled) return
@@ -49,7 +48,7 @@ export function connectServer(config, { timeout = CONNECT_TIMEOUT_MS } = {}) {
   })
 }
 
-export function execRemote(client, command, { onLine, signal, timeoutMs = 0 } = {}) {
+export function execRemote(client, command, { onLine, signal, timeoutMs = 0, capture = true } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new Error('部署已停止'))
@@ -62,19 +61,10 @@ export function execRemote(client, command, { onLine, signal, timeoutMs = 0 } = 
       }
       let stdout = ''
       let stderr = ''
-      let pending = ''
-      let stderrPending = ''
       let finished = false
       let timer = 0
-
-      const flush = (force = false) => {
-        if (!onLine) return
-        const lines = pending.split('\n')
-        pending = force ? '' : lines.pop() ?? ''
-        for (const line of lines) {
-          if (line.length) onLine(line.replace(/\r$/, ''))
-        }
-      }
+      const flushOut = onLine && readLogLines(stream, onLine)
+      const flushErr = onLine && readLogLines(stream.stderr, onLine)
 
       const cleanup = () => {
         if (timer) clearTimeout(timer)
@@ -86,10 +76,8 @@ export function execRemote(client, command, { onLine, signal, timeoutMs = 0 } = 
         if (finished) return
         finished = true
         cleanup()
-        if (onLine) {
-          flush(true)
-          if (stderrPending) onLine(stderrPending.replace(/\r$/, ''))
-        }
+        flushOut?.()
+        flushErr?.()
         resolve({ code: code ?? 0, stdout, stderr, timedOut })
       }
 
@@ -118,24 +106,11 @@ export function execRemote(client, command, { onLine, signal, timeoutMs = 0 } = 
         }, timeoutMs)
       }
 
-      stream.on('data', (chunk) => {
-        const text = chunk.toString('utf8')
-        stdout += text
-        if (onLine) {
-          pending += text
-          flush()
-        }
-      })
-      stream.stderr.on('data', (chunk) => {
-        const text = chunk.toString('utf8')
-        stderr += text
-        if (onLine) {
-          stderrPending += text
-          const lines = stderrPending.split('\n')
-          stderrPending = lines.pop() ?? ''
-          for (const line of lines) if (line.length) onLine(line.replace(/\r$/, ''))
-        }
-      })
+      // 部署已逐行转发输出，只有备份等需要解析命令结果的调用才保留全文。
+      if (capture) {
+        stream.on('data', (chunk) => { stdout += chunk.toString('utf8') })
+        stream.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8') })
+      }
       stream.on('error', (streamError) => {
         if (finished) return
         finished = true

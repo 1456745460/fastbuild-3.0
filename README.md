@@ -21,7 +21,7 @@
 |---|---|
 | 前端 | Vite 7、Vue 3、Vue Router、Element Plus（暗色主题） |
 | 后端 | Node.js、Express、ssh2、archiver |
-| 桌面壳 | Tauri 2（Node 服务作为 sidecar 随窗口启动） |
+| 桌面壳 | Tauri 2（按需启动 Node sidecar） |
 | 数据 | `~/.fastbuild/*.json`（与原 PyQt 版字段兼容） |
 
 配色取自 VS Code 主题 `theme-genie-dark`：`#11111b` / `#181825` / `#1e1e2e` / `#313244`
@@ -49,6 +49,12 @@ npm run tauri:build
 ```
 src-tauri/target/release/bundle/macos/FastBuild.app
 ```
+
+### 桌面版空闲回收
+
+打包版连续 30 秒没有新请求时检查任务状态。部署、等待选择产物、扫描或远程操作期间保留服务。空闲时释放 Node 进程，下次请求自动唤醒。主动隐藏或最小化窗口后，若停留在项目集、服务器、JDK 或 Maven 页面，且没有打开弹窗、输入搜索词或待保存的修改，应用会自动退出。再次使用时重新打开 FastBuild 即可。部署日志页会保留窗口。
+
+部署日志在前后端各保留最近 2000 行，最多 1,048,576 个 UTF-16 码元。单行超过 16,384 个码元时分段显示。
 
 ### macOS 一键打包
 

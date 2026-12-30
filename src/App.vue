@@ -1,16 +1,17 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import AppSidebar from './components/AppSidebar.vue'
-import { api } from './api/client.js'
+import { api, isTauri, setIdleExit } from './api/client.js'
 
 const route = useRoute()
 const activeSession = ref(null)
 const ready = ref(false)
 const startupFailed = ref(false)
 let pollTimer = null
+let pollVersion = 0
+let checkOnReturn = true
 
-// 窗口不可见时不轮询；可见间隔也放宽，Tauri 常驻时不必每 5s 唤醒一次。
 const POLL_INTERVAL_MS = 8000
 
 const showBanner = computed(
@@ -21,7 +22,7 @@ const showBanner = computed(
 )
 
 async function waitForServer() {
-  for (let attempt = 0; attempt < 50; attempt += 1) {
+  for (let attempt = 0; attempt < (isTauri ? 1 : 50); attempt += 1) {
     try {
       await api.get('/health')
       ready.value = true
@@ -35,28 +36,52 @@ async function waitForServer() {
 }
 
 async function pollActive() {
-  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+  const version = ++pollVersion
+  clearTimeout(pollTimer)
+  if (document.hidden || route.name === 'deploy') return
+  checkOnReturn = true
   try {
     const data = await api.get('/deploys/active')
+    if (version !== pollVersion) return
     activeSession.value = data.session
+    checkOnReturn = Boolean(data.session)
   } catch {
+    if (version !== pollVersion) return
     activeSession.value = null
   }
+  // 桌面版只有一个窗口，空闲时没有其它页面会发起部署。
+  if (!isTauri || activeSession.value) pollTimer = setTimeout(pollActive, POLL_INTERVAL_MS)
 }
 
 function onVisibilityChange() {
-  if (document.visibilityState === 'visible') pollActive()
+  if (isTauri) {
+    const allowExit = document.hidden
+      && ['projects', 'servers', 'jdk', 'maven'].includes(route.name)
+      && !document.querySelector('[data-prevent-idle-exit]')
+      && !Array.from(document.querySelectorAll('.el-overlay')).some((el) => el.getClientRects().length)
+    setIdleExit(allowExit).catch(() => {
+      // 无法通知桌面壳时保留窗口，等待下次可见性变化。
+    })
+  }
+  if (document.hidden || !isTauri || checkOnReturn) pollActive()
 }
+
+watch(() => route.name, (current, previous) => {
+  if (previous === 'deploy') checkOnReturn = true
+  if (document.hidden) onVisibilityChange()
+  else if (ready.value && (current === 'deploy' || previous === 'deploy')) pollActive()
+})
 
 onMounted(async () => {
   await waitForServer()
-  await pollActive()
-  pollTimer = setInterval(pollActive, POLL_INTERVAL_MS)
   document.addEventListener('visibilitychange', onVisibilityChange)
+  if (document.hidden) onVisibilityChange()
+  else pollActive()
 })
 
 onBeforeUnmount(() => {
-  if (pollTimer) clearInterval(pollTimer)
+  pollVersion++
+  clearTimeout(pollTimer)
   document.removeEventListener('visibilitychange', onVisibilityChange)
 })
 </script>

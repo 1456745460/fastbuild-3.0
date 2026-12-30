@@ -60,7 +60,7 @@ async function remove(server) {
 </script>
 
 <template>
-  <div class="page">
+  <div class="page" :data-prevent-idle-exit="dialogVisible || undefined">
     <PageHeader title="服务器管理" description="管理 SSH 服务器连接信息">
       <el-button type="primary" :icon="Plus" @click="openCreate">新增服务器</el-button>
     </PageHeader>

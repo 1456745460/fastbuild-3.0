@@ -30,6 +30,7 @@ const moduleDir =
   typeof __dirname === 'string' ? __dirname : path.dirname(fileURLToPath(import.meta.url))
 const DIST_DIR = path.resolve(moduleDir, '..', 'dist')
 const manager = new DeployManager()
+let pendingOperations = 0
 
 // ── 本机访问边界 ─────────────────────────────────────────
 // 服务只该被本机前端使用：任何网页都能向 127.0.0.1 发请求，因此必须显式拒绝
@@ -133,8 +134,15 @@ function uniqueId(items) {
 }
 
 function asyncRoute(handler) {
-  return (request, response, next) => {
-    Promise.resolve(handler(request, response, next)).catch(next)
+  return async (request, response, next) => {
+    pendingOperations++
+    try {
+      await handler(request, response, next)
+    } catch (error) {
+      next(error)
+    } finally {
+      pendingOperations--
+    }
   }
 }
 
@@ -187,6 +195,7 @@ app.get('/api/health', (_request, response) => {
     app: 'fastbuild',
     version: APP_VERSION,
     authorizationRequired: Boolean(RUNTIME_TOKEN),
+    idle: pendingOperations === 0 && !manager.isBusy() && !manager.lastSession?.clients.size,
   })
 })
 
@@ -363,6 +372,7 @@ app.get('/api/jdk/scan', async (request, response) => {
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no',
   })
+  pendingOperations++
   let closed = false
   request.on('close', () => {
     closed = true
@@ -378,6 +388,7 @@ app.get('/api/jdk/scan', async (request, response) => {
   } catch (error) {
     if (!closed) appendLogLine(response, 'error', { message: error.message || String(error) })
   } finally {
+    pendingOperations--
     clearInterval(heartbeat)
     response.end()
   }

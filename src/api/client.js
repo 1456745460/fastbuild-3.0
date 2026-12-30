@@ -1,11 +1,11 @@
-const isTauri =
+export const isTauri =
   typeof window !== 'undefined' &&
   (window.location.protocol === 'tauri:' || window.location.hostname === 'tauri.localhost')
 
 const TAURI_FALLBACK_BASE = 'http://127.0.0.1:47821'
 
-// 浏览器由 Node 服务同源提供（或 Vite 代理），不需要 token；
-// Tauri 下由 Rust 侧生成随机 token 并通过 argv 交给自己的 sidecar，前端向 Rust 取同一次启动的值。
+// 桌面版空闲时会回收服务。每次请求先向 Rust 获取本次进程的连接信息，
+// 只合并正在进行的唤醒，避免缓存已经退出的子进程或重放写请求。
 let runtimePromise = null
 
 export function runtimeInfo() {
@@ -13,9 +13,16 @@ export function runtimeInfo() {
   if (!runtimePromise) {
     runtimePromise = import('@tauri-apps/api/core')
       .then(({ invoke }) => invoke('fastbuild_runtime'))
-      .catch(() => null)
+      .catch((error) => { throw new ApiError(String(error), 0) })
+      .finally(() => { runtimePromise = null })
   }
   return runtimePromise
+}
+
+export async function setIdleExit(allowExit) {
+  if (!isTauri) return
+  const { invoke } = await import('@tauri-apps/api/core')
+  await invoke('fastbuild_visibility', { allowExit })
 }
 
 export const API_BASE = isTauri ? TAURI_FALLBACK_BASE : import.meta.env.VITE_API_BASE || ''

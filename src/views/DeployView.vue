@@ -1,22 +1,27 @@
+<script>
+// 桌面服务空闲回收后，仍可通过后退查看刚结束的部署。只引用已有的有界日志。
+let lastCompleted = null
+</script>
+
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { CopyDocument } from '@element-plus/icons-vue'
-import { api, eventStream } from '../api/client.js'
+import { LogBuffer } from '../../shared/log-buffer.js'
+import { api, eventStream, isTauri } from '../api/client.js'
 
 const route = useRoute()
 const router = useRouter()
 
 const deployId = computed(() => String(route.params.id))
 const session = ref(null)
-const logs = ref([])
+const logs = shallowRef([])
 const progress = ref({ current: 0, total: 0, phase: '', percent: 0 })
 const status = ref('running')
 const statusMessage = ref('')
 const stopping = ref(false)
 const autoScroll = ref(true)
-const artifactRequest = ref(null)
 const artifactDialog = ref({
   visible: false,
   projectName: '',
@@ -29,15 +34,11 @@ const logBody = ref(null)
 let source = null
 let disposed = false
 
-const MAX_LINES = 2000
 // 日志聚合：mvn 一次能刷出几百行（javac verbose），逐行渲染会把 WebView 主线程占满，
 // 表现为日志静止、停止/返回按钮点不动。先入缓冲，按时间窗口批量插入。
 const LOG_BATCH = 300
 const FLUSH_INTERVAL_MS = 80
-// 超过上限再多留一段才裁剪，避免每批都触发整表 key 错位重排。
-const TRIM_SLACK = 500
-
-const pendingLines = []
+let buffer = new LogBuffer((line) => line.text)
 let flushTimer = 0
 let scrollFrame = 0
 let flushing = false
@@ -78,13 +79,10 @@ const artifactCandidates = computed(() => artifactDialog.value.candidates)
 
 function queueLog(line) {
   logSeq += 1
-  pendingLines.push({ id: logSeq, text: line, tone: lineTone(line) })
-  if (!flushTimer && !flushing) flushTimer = setTimeout(flushLogs, FLUSH_INTERVAL_MS)
-}
-
-function trimLogs() {
-  if (logs.value.length <= MAX_LINES + TRIM_SLACK) return
-  logs.value.splice(0, logs.value.length - MAX_LINES)
+  buffer.push({ id: logSeq, text: line, tone: lineTone(line) })
+  if (!document.hidden && !flushTimer && !flushing) {
+    flushTimer = setTimeout(flushLogs, FLUSH_INTERVAL_MS)
+  }
 }
 
 function yieldToMain() {
@@ -97,17 +95,25 @@ async function flushLogs() {
   if (flushing) return
   flushing = true
   try {
-    while (pendingLines.length) {
-      const batch = pendingLines.splice(0, LOG_BATCH)
-      for (const line of batch) logs.value.push(line)
-      trimLogs()
-      // 一批插完还有积压时先让出主线程，别让一次插入变成几十秒的超长任务。
-      if (pendingLines.length) await yieldToMain()
+    while (!disposed && !document.hidden && buffer.items.length) {
+      const lines = buffer.items
+      // id 连续，超过窗口的积压可直接跳过。只发布浅快照，避免代理每一行。
+      const lastId = logs.value[logs.value.length - 1]?.id || 0
+      const rendered = Math.max(0, lastId - lines[0].id + 1)
+      logs.value = lines.slice(0, rendered + LOG_BATCH)
+      if (logs.value.length === lines.length) break
+      await yieldToMain()
     }
   } finally {
     flushing = false
   }
-  scheduleScroll()
+  if (!disposed && !document.hidden) scheduleScroll()
+}
+
+function onVisibilityChange() {
+  clearTimeout(flushTimer)
+  flushTimer = 0
+  if (!document.hidden) flushLogs()
 }
 
 function lineTone(line) {
@@ -141,7 +147,6 @@ function handleEvent(type, data) {
     return
   }
   if (type === 'artifact-request') {
-    artifactRequest.value = data
     artifactDialog.value = {
       visible: true,
       projectName: data.projectName || '',
@@ -158,6 +163,7 @@ function handleEvent(type, data) {
     return
   }
   if (type === 'done') {
+    artifactDialog.value.visible = false
     status.value = data.status
     statusMessage.value = data.message
     stopping.value = false
@@ -168,6 +174,9 @@ function handleEvent(type, data) {
     if (data.status === 'success') queueLog(`✓ ${data.message || '部署完成！'}`)
     else if (data.status === 'failed') queueLog(`✗ 错误：${data.message}`)
     else queueLog(`✗ ${data.message || '部署已停止'}`)
+    if (isTauri) {
+      lastCompleted = { session: session.value, progress: progress.value, buffer, ...data }
+    }
     source?.close()
     source = null
   }
@@ -213,12 +222,11 @@ async function subscribe() {
 
 function resetState() {
   logs.value = []
-  pendingLines.length = 0
+  buffer = new LogBuffer((line) => line.text)
   progress.value = { current: 0, total: 0, phase: '', percent: 0 }
   status.value = 'running'
   statusMessage.value = ''
   stopping.value = false
-  artifactRequest.value = null
   artifactDialog.value = {
     visible: false,
     projectName: '',
@@ -231,23 +239,36 @@ function resetState() {
 }
 
 async function connect() {
+  const id = deployId.value
+  if (lastCompleted?.session.id === id) {
+    session.value = lastCompleted.session
+    progress.value = lastCompleted.progress
+    status.value = lastCompleted.status
+    statusMessage.value = lastCompleted.message
+    buffer = lastCompleted.buffer
+    flushLogs()
+    return
+  }
   try {
-    const data = await api.get(`/deploys/${deployId.value}`)
-    if (disposed) return
+    const data = await api.get(`/deploys/${id}`)
+    if (disposed || id !== deployId.value) return
+    lastCompleted = null
     session.value = data.session
     status.value = data.session.status
     statusMessage.value = data.session.message || ''
-    if (data.session.project) progress.value = { ...progress.value }
     await subscribe()
   } catch (error) {
-    if (disposed) return
+    if (disposed || id !== deployId.value) return
     status.value = 'failed'
     statusMessage.value = error.message
     queueLog(`✗ ${error.message}`)
   }
 }
 
-onMounted(connect)
+onMounted(() => {
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  connect()
+})
 
 // /deploy/A → /deploy/B 会复用同一个组件：必须重新拉会话与订阅，否则一直显示 A 的日志。
 watch(deployId, (current, previous) => {
@@ -258,6 +279,7 @@ watch(deployId, (current, previous) => {
 })
 
 function stopStream() {
+  streamSeq += 1
   source?.close()
   source = null
   clearTimeout(flushTimer)
@@ -267,6 +289,7 @@ function stopStream() {
 }
 
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   disposed = true
   stopStream()
 })
@@ -334,8 +357,7 @@ async function cancelArtifact() {
 }
 
 async function copyLogs() {
-  await flushLogs()
-  const text = logs.value.map((line) => line.text).join('\n')
+  const text = buffer.items.map((line) => line.text).join('\n')
   try {
     await navigator.clipboard.writeText(text)
     ElMessage.success('日志已复制到剪贴板')

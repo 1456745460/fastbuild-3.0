@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { FolderOpened } from '@element-plus/icons-vue'
 import PageHeader from '../components/PageHeader.vue'
@@ -14,6 +14,8 @@ const form = reactive({
   settings_file: '',
   mvn_command: '',
 })
+
+const dirty = computed(() => Object.keys(form).some((key) => form[key] !== (store.maven[key] || '')))
 
 function fill(maven) {
   form.repo_dir = maven.repo_dir || ''
@@ -75,7 +77,7 @@ async function save() {
 </script>
 
 <template>
-  <div class="page">
+  <div class="page" :data-prevent-idle-exit="dirty || saving || undefined">
     <PageHeader
       title="Maven 配置"
       description="配置全局 Maven 仓库、settings.xml 和 mvn 可执行文件"
